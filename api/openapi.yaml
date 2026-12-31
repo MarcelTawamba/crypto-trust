@@ -1,0 +1,188 @@
+openapi: 3.1.0
+info:
+  title: Crypto Trust B2B2C API
+  version: 0.1.0
+  description: >
+    Zero-custody workflow API bridging legal estate trusts with non-custodial
+    2-of-3 multi-sig vaults. All mutating JSON requests are screened by the
+    Zero-Custody Secret Scanner middleware.
+servers:
+  - url: http://localhost:8080
+    description: Local development / Sandbox server
+paths:
+  /health:
+    get:
+      summary: Health check
+      operationId: getHealth
+      responses:
+        "200":
+          description: Service healthy
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, mode, zero_custody_guardrail]
+                properties:
+                  status: { type: string, example: ok }
+                  mode: { type: string, enum: [sandbox, postgres] }
+                  zero_custody_guardrail: { type: string, example: active }
+  /api/v1/firms:
+    get:
+      summary: List accessible firms (sandbox switcher lists demo firms; prod returns current firm)
+      operationId: listFirms
+      responses:
+        "200":
+          description: Firm list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [firms]
+                properties:
+                  firms:
+                    type: array
+                    items: { $ref: "#/components/schemas/Firm" }
+  /api/v1/firms/current:
+    get:
+      summary: Get current authenticated firm branding and metadata
+      operationId: getCurrentFirm
+      responses:
+        "200":
+          description: Current firm
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Firm"
+  /api/v1/trust-cases:
+    get:
+      summary: List trust cases scoped to the authenticated firm
+      operationId: listTrustCases
+      responses:
+        "200":
+          description: Trust cases
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [trust_cases]
+                properties:
+                  trust_cases:
+                    type: array
+                    items: { $ref: "#/components/schemas/TrustCase" }
+    post:
+      summary: Create a new trust case (attorney or firm_admin)
+      operationId: createTrustCase
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateTrustCaseInput"
+      responses:
+        "201":
+          description: Created trust case
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TrustCase"
+        "403":
+          description: Insufficient role permissions
+        "422":
+          description: Validation error or forbidden secret material detected
+  /api/v1/trust-cases/{id}:
+    get:
+      summary: Get full trust case details scoped to the authenticated firm
+      operationId: getTrustCase
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Trust case detail
+        "404":
+          description: Trust case not found in current firm
+  /api/v1/audit-logs:
+    get:
+      summary: List append-only audit logs for the authenticated firm
+      operationId: listAuditLogs
+      responses:
+        "200":
+          description: Audit log events
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [audit_logs]
+                properties:
+                  audit_logs:
+                    type: array
+                    items: { $ref: "#/components/schemas/AuditLog" }
+  /api/v1/guardrails/test-scan:
+    post:
+      summary: Test a JSON payload against the zero-custody secret scanner middleware
+      operationId: testSecretScan
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        "200":
+          description: Payload passed zero-custody inspection
+        "422":
+          description: Zero-custody violation rejected before handler execution
+components:
+  schemas:
+    Firm:
+      type: object
+      required: [id, name, slug, brand_primary_color, subscription_status]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        slug: { type: string }
+        brand_primary_color: { type: string }
+        logo_url: { type: string, nullable: true }
+        jurisdiction_state: { type: string, nullable: true }
+        subscription_status:
+          type: string
+          enum: [trialing, active, past_due, canceled]
+    TrustCase:
+      type: object
+      required: [id, firm_id, trust_name, governing_state, key_topology, status]
+      properties:
+        id: { type: string, format: uuid }
+        firm_id: { type: string, format: uuid }
+        trust_name: { type: string }
+        governing_state: { type: string }
+        key_topology:
+          type: string
+          enum: [grantor_majority_2_of_3, collaborative_advisor_2_of_3, timelocked_recovery]
+        status:
+          type: string
+          enum: [draft, onboarding, vault_pending, active, check_in_due, triggered, archived]
+    CreateTrustCaseInput:
+      type: object
+      required: [trust_name, governing_state]
+      properties:
+        trust_name: { type: string, minLength: 3, maxLength: 160 }
+        governing_state: { type: string, minLength: 2, maxLength: 2 }
+        key_topology:
+          type: string
+          enum: [grantor_majority_2_of_3, collaborative_advisor_2_of_3, timelocked_recovery]
+        client_email: { type: string, format: email }
+        successor_email: { type: string, format: email }
+    AuditLog:
+      type: object
+      required: [id, firm_id, action, metadata, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        firm_id: { type: string, format: uuid }
+        trust_case_id: { type: string, format: uuid, nullable: true }
+        actor_user_id: { type: string, format: uuid, nullable: true }
+        action: { type: string }
+        metadata: { type: object, additionalProperties: true }
+        created_at: { type: string, format: date-time }

@@ -1,0 +1,21 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: crypto-trust-postgres
+    environment:
+      POSTGRES_DB: crypto_trust
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - "5432:5432"
+    volumes:
+      - crypto_trust_pgdata:/var/lib/postgresql/data
+      - ./apps/api/db/migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d crypto_trust"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  crypto_trust_pgdata:
