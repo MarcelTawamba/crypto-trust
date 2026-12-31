@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import {
   CheckCircle2,
@@ -12,6 +12,7 @@ import {
   Lock,
   Mail,
   Plus,
+  RefreshCw,
   ShieldAlert,
   ShieldCheck,
   Trash2,
@@ -29,8 +30,10 @@ import type {
   EncryptedEnvelope,
   InviteRole,
   TrustCaseDetail,
+  VaultBalanceResponse,
 } from '../types/domain';
 import { StatusBadge, chainLabel, formatTopology, shortenHex } from './StatusBadge';
+import { SafeVaultWizard } from './SafeVaultWizard';
 
 interface Props {
   ctx: SandboxContext;
@@ -93,6 +96,30 @@ export function TrustCaseDrawer({
 
   const [statusBusy, setStatusBusy] = useState(false);
   const [statusError, setStatusError] = useState<string | null>(null);
+  const [wizardOpen, setWizardOpen] = useState(false);
+  const [balances, setBalances] = useState<Record<string, VaultBalanceResponse>>({});
+  const [balanceBusy, setBalanceBusy] = useState<Record<string, boolean>>({});
+
+  const verifiedVault = detail?.vaults.find((v) => v.is_verified);
+
+  const loadVaultBalance = async (caseId: string, vaultId: string) => {
+    setBalanceBusy((p) => ({ ...p, [vaultId]: true }));
+    try {
+      const bal = await api.getVaultBalance(ctx, caseId, vaultId);
+      setBalances((p) => ({ ...p, [vaultId]: bal }));
+    } catch {
+      // Keep drawer resilient if balance RPC fails.
+    } finally {
+      setBalanceBusy((p) => ({ ...p, [vaultId]: false }));
+    }
+  };
+
+  useEffect(() => {
+    if (!detail || !verifiedVault) return;
+    if (balances[verifiedVault.id]) return;
+    void loadVaultBalance(detail.trust_case.id, verifiedVault.id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [detail?.trust_case.id, verifiedVault?.id]);
 
   if (!loading && !detail) return null;
 
@@ -416,60 +443,124 @@ export function TrustCaseDrawer({
 
               {/* Vault summary */}
               <section>
-                <div className="mb-2 flex items-center gap-2 text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
-                  <ShieldCheck className="h-4 w-4 text-brand" />
-                  Non-Custodial Multi-Sig Vault
+                <div className="mb-2 flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                    <ShieldCheck className="h-4 w-4 text-brand" />
+                    Non-Custodial Multi-Sig Vault
+                  </div>
+                  {canEditHints && !verifiedVault && (
+                    <button
+                      type="button"
+                      onClick={() => setWizardOpen(true)}
+                      style={{ backgroundColor: 'var(--firm-primary)' }}
+                      className="rounded-md px-3 py-1 text-[11px] font-medium text-white hover:opacity-90"
+                    >
+                      Launch 2-of-3 Safe Wizard
+                    </button>
+                  )}
                 </div>
                 {detail.vaults.length === 0 ? (
                   <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50 p-4 text-sm text-slate-600 dark:border-slate-700 dark:bg-slate-950/50 dark:text-slate-400">
-                    Vault not deployed yet. Complete signer onboarding and EIP-191 verification in
-                    Phase 3 to deploy the <span className="font-medium">2-of-3 Safe</span>.
+                    Vault not deployed yet. Launch the guided wizard to verify all 3 signers via
+                    EIP-191 and deploy a <span className="font-medium">2-of-3 Safe</span>.
                   </div>
                 ) : (
-                  detail.vaults.map((v) => (
-                    <div
-                      key={v.id}
-                      className="rounded-xl border border-slate-200 bg-slate-50 p-4 text-sm dark:border-slate-800 dark:bg-slate-950/60"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="font-mono text-xs font-medium text-slate-900 break-all dark:text-slate-100">
-                          {v.vault_address}
+                  detail.vaults.map((v) => {
+                    const bal = balances[v.id];
+                    return (
+                      <div
+                        key={v.id}
+                        className="rounded-xl border border-slate-200 bg-slate-50 p-4 text-sm dark:border-slate-800 dark:bg-slate-950/60"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="font-mono text-xs font-medium text-slate-900 break-all dark:text-slate-100">
+                            {v.vault_address}
+                          </div>
+                          {v.is_verified ? (
+                            <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-xs font-medium text-emerald-700 dark:border-emerald-800/70 dark:bg-emerald-950/60 dark:text-emerald-300">
+                              <CheckCircle2 className="h-3.5 w-3.5" />
+                              {v.threshold}-of-{v.signer_count} Verified
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 border border-amber-200 px-2 py-0.5 text-xs font-medium text-amber-800 dark:border-amber-800/70 dark:bg-amber-950/60 dark:text-amber-300">
+                              <Clock className="h-3.5 w-3.5" />
+                              Pending Deployment ({detail.signers.filter((s) => !!s.verified_at).length}/3 verified)
+                            </span>
+                          )}
                         </div>
-                        <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-xs font-medium text-emerald-700 dark:border-emerald-800/70 dark:bg-emerald-950/60 dark:text-emerald-300">
-                          <CheckCircle2 className="h-3.5 w-3.5" />
-                          {v.threshold}-of-{v.signer_count} Verified
-                        </span>
+                        <div className="mt-3 grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                          <div>
+                            <div className="text-slate-500 dark:text-slate-400">Network</div>
+                            <div className="font-medium text-slate-900 dark:text-slate-100">
+                              {chainLabel(v.chain_id)}
+                            </div>
+                          </div>
+                          <div>
+                            <div className="text-slate-500 dark:text-slate-400">Safe Version</div>
+                            <div className="font-medium text-slate-900 dark:text-slate-100">
+                              {v.safe_version ?? '—'}
+                            </div>
+                          </div>
+                          <div>
+                            <div className="text-slate-500 dark:text-slate-400">Firm Keys Held</div>
+                            <div className="font-semibold text-emerald-700 dark:text-emerald-400">
+                              0
+                            </div>
+                          </div>
+                          <div>
+                            <div className="text-slate-500 dark:text-slate-400">
+                              Platform Keys Held
+                            </div>
+                            <div className="font-semibold text-emerald-700 dark:text-emerald-400">
+                              0
+                            </div>
+                          </div>
+                        </div>
+
+                        {v.is_verified && (
+                          <div className="mt-3 border-t border-slate-200 pt-3 dark:border-slate-800">
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                              <div className="flex flex-wrap items-center gap-4">
+                                <div>
+                                  <span className="text-slate-500 dark:text-slate-400">ETH: </span>
+                                  <span className="font-mono font-semibold text-slate-900 dark:text-slate-100">
+                                    {bal ? bal.eth_balance : '…'}
+                                  </span>
+                                </div>
+                                <div>
+                                  <span className="text-slate-500 dark:text-slate-400">USDC: </span>
+                                  <span className="font-mono font-semibold text-slate-900 dark:text-slate-100">
+                                    {bal ? bal.usdc_balance : '…'}
+                                  </span>
+                                </div>
+                                {bal && (
+                                  <span className="rounded bg-white border border-slate-200 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300">
+                                    {bal.source === 'live_rpc' ? 'Live RPC' : 'Sandbox Read-Only'}
+                                  </span>
+                                )}
+                              </div>
+                              <button
+                                type="button"
+                                disabled={!!balanceBusy[v.id]}
+                                onClick={() => void loadVaultBalance(detail.trust_case.id, v.id)}
+                                className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                              >
+                                <RefreshCw
+                                  className={`h-3 w-3 ${balanceBusy[v.id] ? 'animate-spin' : ''}`}
+                                />
+                                Refresh
+                              </button>
+                            </div>
+                            {bal?.rpc_error && (
+                              <div className="mt-1.5 text-[11px] text-amber-700 dark:text-amber-300">
+                                RPC notice: {bal.rpc_error}
+                              </div>
+                            )}
+                          </div>
+                        )}
                       </div>
-                      <div className="mt-3 grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
-                        <div>
-                          <div className="text-slate-500 dark:text-slate-400">Network</div>
-                          <div className="font-medium text-slate-900 dark:text-slate-100">
-                            {chainLabel(v.chain_id)}
-                          </div>
-                        </div>
-                        <div>
-                          <div className="text-slate-500 dark:text-slate-400">Safe Version</div>
-                          <div className="font-medium text-slate-900 dark:text-slate-100">
-                            {v.safe_version ?? '—'}
-                          </div>
-                        </div>
-                        <div>
-                          <div className="text-slate-500 dark:text-slate-400">Firm Keys Held</div>
-                          <div className="font-semibold text-emerald-700 dark:text-emerald-400">
-                            0
-                          </div>
-                        </div>
-                        <div>
-                          <div className="text-slate-500 dark:text-slate-400">
-                            Platform Keys Held
-                          </div>
-                          <div className="font-semibold text-emerald-700 dark:text-emerald-400">
-                            0
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-                  ))
+                    );
+                  })
                 )}
               </section>
 
@@ -914,6 +1005,15 @@ export function TrustCaseDrawer({
           )}
         </div>
       </div>
+
+      {wizardOpen && detail && (
+        <SafeVaultWizard
+          ctx={ctx}
+          detail={detail}
+          onClose={() => setWizardOpen(false)}
+          onDeployed={onRefresh}
+        />
+      )}
     </div>
   );
 }

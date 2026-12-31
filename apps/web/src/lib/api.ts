@@ -6,14 +6,19 @@ import type {
   CreateAssetInventoryInput,
   CreateInvitationResponse,
   CreateTrustCaseInput,
+  DeployVaultInput,
   EncryptedEnvelope,
   Firm,
   HealthResponse,
   InvitationPreview,
   InviteRole,
   Role,
+  SignerChallengeInput,
+  SignerChallengeResponse,
   TrustCase,
   TrustCaseDetail,
+  Vault,
+  VaultBalanceResponse,
   VaultSigner,
 } from '../types/domain';
 
@@ -149,6 +154,46 @@ export const api = {
       `/api/v1/trust-cases/${encodeURIComponent(caseId)}/signers/${encodeURIComponent(signerId)}/encrypted-hint`,
       ctx,
       { method: 'PUT', body: JSON.stringify({ encrypted_location_hint: encryptedLocationHint }) },
+    );
+  },
+  issueSignerChallenge(
+    ctx: SandboxContext,
+    caseId: string,
+    input: SignerChallengeInput,
+  ): Promise<SignerChallengeResponse> {
+    return request<SignerChallengeResponse>(
+      `/api/v1/trust-cases/${encodeURIComponent(caseId)}/signers/challenge`,
+      ctx,
+      { method: 'POST', body: JSON.stringify(input) },
+    );
+  },
+  verifySignerSignature(
+    ctx: SandboxContext,
+    caseId: string,
+    signerId: string,
+    signature: string,
+  ): Promise<VaultSigner> {
+    return request<VaultSigner>(
+      `/api/v1/trust-cases/${encodeURIComponent(caseId)}/signers/${encodeURIComponent(signerId)}/verify`,
+      ctx,
+      { method: 'POST', body: JSON.stringify({ signature }) },
+    );
+  },
+  deployVault(ctx: SandboxContext, caseId: string, input: DeployVaultInput): Promise<Vault> {
+    return request<Vault>(
+      `/api/v1/trust-cases/${encodeURIComponent(caseId)}/vaults/deploy`,
+      ctx,
+      { method: 'POST', body: JSON.stringify(input) },
+    );
+  },
+  getVaultBalance(
+    ctx: SandboxContext,
+    caseId: string,
+    vaultId: string,
+  ): Promise<VaultBalanceResponse> {
+    return request<VaultBalanceResponse>(
+      `/api/v1/trust-cases/${encodeURIComponent(caseId)}/vaults/${encodeURIComponent(vaultId)}/balance`,
+      ctx,
     );
   },
   async listAuditLogs(ctx: SandboxContext, limit = 50): Promise<AuditLog[]> {

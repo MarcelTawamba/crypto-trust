@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Crypto Trust B2B2C API
-  version: 0.2.0
+  version: 0.3.0
   description: >
     Zero-custody workflow API bridging legal estate trusts with non-custodial
     2-of-3 multi-sig vaults. All mutating JSON requests are screened by the
@@ -195,6 +195,63 @@ paths:
       responses:
         "200": { description: Signer updated }
         "422": { description: Invalid envelope or forbidden plaintext field }
+  /api/v1/trust-cases/{id}/signers/challenge:
+    post:
+      summary: Issue a single-use EIP-191 ownership verification challenge for a signer
+      operationId: issueSignerChallenge
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "201": { description: Challenge issued with nonce and expiry }
+        "422": { description: Invalid address or role }
+  /api/v1/trust-cases/{id}/signers/{signerId}/verify:
+    post:
+      summary: Verify a signer EIP-191 signature server-side via go-ethereum ecrecover
+      operationId: verifySignerSignature
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: signerId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Signer verified and single-use nonce consumed }
+        "410": { description: Challenge expired }
+        "422": { description: Signature mismatch or missing challenge }
+  /api/v1/trust-cases/{id}/vaults/deploy:
+    post:
+      summary: Finalize a 2-of-3 Safe vault deployment once all 3 signers are verified
+      operationId: deployVault
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Vault deployed and case activated }
+        "422": { description: Unverified signers or invalid address/tx hash }
+  /api/v1/trust-cases/{id}/vaults/{vaultId}/balance:
+    get:
+      summary: Read-only ETH and USDC balance check for a deployed vault
+      operationId: getVaultBalance
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: vaultId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Vault balance (live_rpc or sandbox_simulated) }
+        "404": { description: Vault not found in current firm }
   /api/v1/audit-logs:
     get:
       summary: List append-only audit logs for the authenticated firm

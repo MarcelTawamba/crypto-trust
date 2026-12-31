@@ -132,6 +132,35 @@ FROM audit_logs
 WHERE firm_id = $1 AND trust_case_id = $2
 ORDER BY created_at DESC;
 
+-- name: GetVaultByID :one
+SELECT id, firm_id, trust_case_id, chain_family, chain_id, vault_address, descriptor, safe_version, deployment_tx_hash, threshold, signer_count, is_verified, created_at, updated_at
+FROM vaults
+WHERE firm_id = $1 AND trust_case_id = $2 AND id = $3;
+
+-- name: CreatePendingVault :one
+INSERT INTO vaults (firm_id, trust_case_id, chain_family, chain_id, vault_address, safe_version, threshold, signer_count, is_verified)
+VALUES ($1, $2, 'evm', $3, $4, '1.4.1', 2, 3, false)
+RETURNING id, firm_id, trust_case_id, chain_family, chain_id, vault_address, descriptor, safe_version, deployment_tx_hash, threshold, signer_count, is_verified, created_at, updated_at;
+
+-- name: FinalizeVaultDeployment :one
+UPDATE vaults
+SET chain_id = $3, vault_address = $4, safe_version = $5, deployment_tx_hash = $6, threshold = $7, is_verified = true, updated_at = now()
+WHERE firm_id = $1 AND trust_case_id = $2
+RETURNING id, firm_id, trust_case_id, chain_family, chain_id, vault_address, descriptor, safe_version, deployment_tx_hash, threshold, signer_count, is_verified, created_at, updated_at;
+
+-- name: SetSignerChallenge :one
+UPDATE vault_signers
+SET wallet_address = $3, signer_type = $4, hardware_label = $5, verification_nonce = $6, verification_expires_at = $7,
+    verified_at = CASE WHEN lower(wallet_address) = lower($3) THEN verified_at ELSE NULL END
+WHERE firm_id = $1 AND id = $2
+RETURNING id, firm_id, vault_id, user_id, signer_role, signer_type, wallet_address, hardware_label, encrypted_location_hint, verification_nonce, verification_expires_at, verification_signature, verified_at, created_at;
+
+-- name: MarkSignerVerified :one
+UPDATE vault_signers
+SET verification_signature = $3, verified_at = now(), verification_nonce = NULL, verification_expires_at = NULL
+WHERE firm_id = $1 AND id = $2
+RETURNING id, firm_id, vault_id, user_id, signer_role, signer_type, wallet_address, hardware_label, encrypted_location_hint, verification_signature, verified_at, created_at;
+
 -- name: AppendAuditLog :one
 INSERT INTO audit_logs (firm_id, trust_case_id, actor_user_id, action, ip_hash, metadata)
 VALUES ($1, $2, $3, $4, $5, $6)

@@ -10,12 +10,14 @@ import (
 	"github.com/go-chi/cors"
 	"github.com/marceltawamba/crypto-trust/apps/api/internal/auth"
 	"github.com/marceltawamba/crypto-trust/apps/api/internal/domain"
+	"github.com/marceltawamba/crypto-trust/apps/api/internal/ethrpc"
 	"github.com/marceltawamba/crypto-trust/apps/api/internal/guardrails"
 	"github.com/marceltawamba/crypto-trust/apps/api/internal/store"
 )
 
 type Config struct {
 	Store              store.Store
+	BalanceReader      *ethrpc.BalanceReader
 	Logger             *slog.Logger
 	SandboxMode        bool
 	AllowedCORSOrigins []string
@@ -26,6 +28,11 @@ func NewRouter(cfg Config) http.Handler {
 	logger := cfg.Logger
 	if logger == nil {
 		logger = slog.Default()
+	}
+
+	balanceReader := cfg.BalanceReader
+	if balanceReader == nil {
+		balanceReader = ethrpc.NewBalanceReader("")
 	}
 
 	origins := cfg.AllowedCORSOrigins
@@ -49,9 +56,10 @@ func NewRouter(cfg Config) http.Handler {
 	r.Use(guardrails.SecretScannerMiddleware)
 
 	h := &Handlers{
-		store:       cfg.Store,
-		logger:      logger,
-		sandboxMode: cfg.SandboxMode,
+		store:         cfg.Store,
+		balanceReader: balanceReader,
+		logger:        logger,
+		sandboxMode:   cfg.SandboxMode,
 	}
 
 	r.Get("/health", h.Health)
@@ -82,6 +90,15 @@ func NewRouter(cfg Config) http.Handler {
 
 		api.With(auth.RequireRoles(domain.RoleFirmAdmin, domain.RoleAttorney, domain.RoleClient, domain.RoleSuccessor)).
 			Put("/trust-cases/{id}/signers/{signerId}/encrypted-hint", h.UpdateSignerEncryptedHint)
+
+		// Phase 3: EIP-191 Signer Verification, Safe Deployment & Read-Only Balances
+		api.With(auth.RequireRoles(domain.RoleFirmAdmin, domain.RoleAttorney, domain.RoleClient, domain.RoleSuccessor)).
+			Post("/trust-cases/{id}/signers/challenge", h.IssueSignerChallenge)
+		api.With(auth.RequireRoles(domain.RoleFirmAdmin, domain.RoleAttorney, domain.RoleClient, domain.RoleSuccessor)).
+			Post("/trust-cases/{id}/signers/{signerId}/verify", h.VerifySignerSignature)
+		api.With(auth.RequireRoles(domain.RoleFirmAdmin, domain.RoleAttorney, domain.RoleClient)).
+			Post("/trust-cases/{id}/vaults/deploy", h.DeployVault)
+		api.Get("/trust-cases/{id}/vaults/{vaultId}/balance", h.GetVaultBalance)
 
 		api.With(auth.RequireRoles(domain.RoleFirmAdmin, domain.RoleAttorney)).
 			Get("/audit-logs", h.ListAuditLogs)

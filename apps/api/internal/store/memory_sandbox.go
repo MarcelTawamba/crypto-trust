@@ -9,33 +9,41 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/marceltawamba/crypto-trust/apps/api/internal/domain"
+	"github.com/marceltawamba/crypto-trust/apps/api/internal/ethverify"
 )
 
 type MemorySandboxStore struct {
-	mu             sync.RWMutex
-	firms          map[uuid.UUID]domain.Firm
-	cases          map[uuid.UUID]domain.TrustCase
-	invitations    map[uuid.UUID][]domain.CaseInvitation
-	vaults         map[uuid.UUID][]domain.Vault
-	signers        map[uuid.UUID][]domain.VaultSigner
-	assetInventory map[uuid.UUID][]domain.AssetInventoryItem
-	documents      map[uuid.UUID][]domain.Document
-	checkIns       map[uuid.UUID][]domain.CheckIn
-	auditLogs      []domain.AuditLog
+	mu               sync.RWMutex
+	firms            map[uuid.UUID]domain.Firm
+	cases            map[uuid.UUID]domain.TrustCase
+	invitations      map[uuid.UUID][]domain.CaseInvitation
+	vaults           map[uuid.UUID][]domain.Vault
+	signers          map[uuid.UUID][]domain.VaultSigner
+	signerChallenges map[uuid.UUID]pendingChallenge
+	assetInventory   map[uuid.UUID][]domain.AssetInventoryItem
+	documents        map[uuid.UUID][]domain.Document
+	checkIns         map[uuid.UUID][]domain.CheckIn
+	auditLogs        []domain.AuditLog
+}
+
+type pendingChallenge struct {
+	nonce     string
+	expiresAt time.Time
 }
 
 func ptr[T any](v T) *T { return &v }
 
 func NewMemorySandboxStore() *MemorySandboxStore {
 	s := &MemorySandboxStore{
-		firms:          make(map[uuid.UUID]domain.Firm),
-		cases:          make(map[uuid.UUID]domain.TrustCase),
-		invitations:    make(map[uuid.UUID][]domain.CaseInvitation),
-		vaults:         make(map[uuid.UUID][]domain.Vault),
-		signers:        make(map[uuid.UUID][]domain.VaultSigner),
-		assetInventory: make(map[uuid.UUID][]domain.AssetInventoryItem),
-		documents:      make(map[uuid.UUID][]domain.Document),
-		checkIns:       make(map[uuid.UUID][]domain.CheckIn),
+		firms:            make(map[uuid.UUID]domain.Firm),
+		cases:            make(map[uuid.UUID]domain.TrustCase),
+		invitations:      make(map[uuid.UUID][]domain.CaseInvitation),
+		vaults:           make(map[uuid.UUID][]domain.Vault),
+		signers:          make(map[uuid.UUID][]domain.VaultSigner),
+		signerChallenges: make(map[uuid.UUID]pendingChallenge),
+		assetInventory:   make(map[uuid.UUID][]domain.AssetInventoryItem),
+		documents:        make(map[uuid.UUID][]domain.Document),
+		checkIns:         make(map[uuid.UUID][]domain.CheckIn),
 	}
 	s.seed()
 	return s
@@ -278,8 +286,10 @@ func (s *MemorySandboxStore) seed() {
 		},
 	}
 
-	// Case 2: Vault Pending (Apex)
+	// Case 2: Vault Pending (Apex) — seeded pending vault with 2 verified signers
+	// so users can verify the 3rd signer via EIP-191 and deploy a 2-of-3 Safe.
 	okonkwoCaseID := uuid.MustParse("cccc1111-1111-4111-8111-000000000002")
+	okonkwoVaultID := uuid.MustParse("dddd1111-1111-4111-8111-000000000002")
 	s.cases[okonkwoCaseID] = domain.TrustCase{
 		ID:              okonkwoCaseID,
 		FirmID:          apexID,
@@ -290,9 +300,52 @@ func (s *MemorySandboxStore) seed() {
 		Status:          domain.CaseStatusVaultPending,
 		SignerCount:     3,
 		VerifiedSigners: 2,
+		ChainID:         ptr(baseSepolia),
 		ClientEmail:     ptr("chidi.okonkwo@example.com"),
 		CreatedAt:       now.AddDate(0, -1, -5),
 		UpdatedAt:       now.AddDate(0, 0, -5),
+	}
+	s.vaults[okonkwoCaseID] = []domain.Vault{
+		{
+			ID:           okonkwoVaultID,
+			FirmID:       apexID,
+			TrustCaseID:  okonkwoCaseID,
+			ChainFamily:  "evm",
+			ChainID:      ptr(baseSepolia),
+			VaultAddress: "pending-safe-cccc1111",
+			SafeVersion:  ptr("1.4.1"),
+			Threshold:    2,
+			SignerCount:  3,
+			IsVerified:   false,
+			CreatedAt:    now.AddDate(0, -1, -4),
+			UpdatedAt:    now.AddDate(0, 0, -5),
+		},
+	}
+	s.signers[okonkwoCaseID] = []domain.VaultSigner{
+		{
+			ID:                    uuid.MustParse("eeee2222-2222-4222-8222-000000000001"),
+			FirmID:                apexID,
+			VaultID:               okonkwoVaultID,
+			SignerRole:            "grantor_primary",
+			SignerType:            "hardware_wallet",
+			WalletAddress:         "0x1111111111111111111111111111111111111111",
+			HardwareLabel:         ptr("Ledger Flex — Daily"),
+			VerificationSignature: ptr("0xseed...0001"),
+			VerifiedAt:            ptr(now.AddDate(0, -1, -3)),
+			CreatedAt:             now.AddDate(0, -1, -4),
+		},
+		{
+			ID:                    uuid.MustParse("eeee2222-2222-4222-8222-000000000002"),
+			FirmID:                apexID,
+			VaultID:               okonkwoVaultID,
+			SignerRole:            "grantor_backup",
+			SignerType:            "hardware_wallet",
+			WalletAddress:         "0x2222222222222222222222222222222222222222",
+			HardwareLabel:         ptr("Trezor Safe 5 — Bank Box"),
+			VerificationSignature: ptr("0xseed...0002"),
+			VerifiedAt:            ptr(now.AddDate(0, 0, -5)),
+			CreatedAt:             now.AddDate(0, -1, -4),
+		},
 	}
 
 	// Case 3: Onboarding (Apex)
@@ -813,6 +866,291 @@ func (s *MemorySandboxStore) UpdateSignerEncryptedHint(_ context.Context, firmID
 		}
 	}
 	return domain.VaultSigner{}, ErrNotFound
+}
+
+func (s *MemorySandboxStore) IssueSignerChallenge(_ context.Context, firmID, caseID, actorUserID uuid.UUID, input domain.SignerChallengeInput) (domain.SignerChallengeResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tc, ok := s.cases[caseID]
+	if !ok || tc.FirmID != firmID {
+		return domain.SignerChallengeResponse{}, ErrNotFound
+	}
+	checksumAddr, err := ethverify.NormalizeAddress(input.WalletAddress)
+	if err != nil {
+		return domain.SignerChallengeResponse{}, ErrInvalidAddress
+	}
+
+	chainID := input.ChainID
+	if chainID == 0 {
+		chainID = 84532
+	}
+	signerType := strings.TrimSpace(input.SignerType)
+	if signerType == "" {
+		signerType = "hardware_wallet"
+	}
+
+	now := time.Now().UTC()
+	var vault domain.Vault
+	if len(s.vaults[caseID]) == 0 {
+		vault = domain.Vault{
+			ID:           uuid.New(),
+			FirmID:       firmID,
+			TrustCaseID:  caseID,
+			ChainFamily:  "evm",
+			ChainID:      ptr(chainID),
+			VaultAddress: "pending-safe-" + caseID.String()[:8],
+			SafeVersion:  ptr("1.4.1"),
+			Threshold:    2,
+			SignerCount:  3,
+			IsVerified:   false,
+			CreatedAt:    now,
+			UpdatedAt:    now,
+		}
+		s.vaults[caseID] = []domain.Vault{vault}
+		tc.ChainID = ptr(chainID)
+	} else {
+		vault = s.vaults[caseID][0]
+	}
+
+	nonce, err := GenerateChallengeNonce()
+	if err != nil {
+		return domain.SignerChallengeResponse{}, err
+	}
+	expiresAt := now.Add(15 * time.Minute).Truncate(time.Second)
+
+	var labelPtr *string
+	if l := strings.TrimSpace(input.HardwareLabel); l != "" {
+		labelPtr = &l
+	}
+
+	signers := s.signers[caseID]
+	foundIdx := -1
+	for idx, sg := range signers {
+		if sg.SignerRole == input.SignerRole {
+			foundIdx = idx
+			break
+		}
+	}
+
+	var signer domain.VaultSigner
+	if foundIdx >= 0 {
+		signer = signers[foundIdx]
+		if !strings.EqualFold(signer.WalletAddress, checksumAddr) {
+			signer.VerifiedAt = nil
+			signer.VerificationSignature = nil
+		}
+		signer.WalletAddress = checksumAddr
+		signer.SignerType = signerType
+		if labelPtr != nil {
+			signer.HardwareLabel = labelPtr
+		}
+		signers[foundIdx] = signer
+	} else {
+		signer = domain.VaultSigner{
+			ID:            uuid.New(),
+			FirmID:        firmID,
+			VaultID:       vault.ID,
+			SignerRole:    input.SignerRole,
+			SignerType:    signerType,
+			WalletAddress: checksumAddr,
+			HardwareLabel: labelPtr,
+			CreatedAt:     now,
+		}
+		signers = append(signers, signer)
+	}
+	s.signers[caseID] = signers
+	s.signerChallenges[signer.ID] = pendingChallenge{nonce: nonce, expiresAt: expiresAt}
+
+	tc.UpdatedAt = now
+	s.cases[caseID] = tc
+
+	msg := ethverify.BuildSignerChallengeMessage(caseID.String(), signer.SignerRole, signer.WalletAddress, nonce, expiresAt)
+	s.auditLogs = append(s.auditLogs, domain.AuditLog{
+		ID:          uuid.New(),
+		FirmID:      firmID,
+		TrustCaseID: ptr(caseID),
+		ActorUserID: ptr(actorUserID),
+		Action:      "signer.challenge_issued",
+		Metadata:    map[string]any{"signer_role": signer.SignerRole, "wallet_address": signer.WalletAddress},
+		CreatedAt:   now,
+	})
+
+	return domain.SignerChallengeResponse{
+		Signer:           signer,
+		ChallengeMessage: msg,
+		Nonce:            nonce,
+		ExpiresAt:        expiresAt,
+	}, nil
+}
+
+func (s *MemorySandboxStore) VerifySignerSignature(_ context.Context, firmID, caseID, signerID, actorUserID uuid.UUID, signature string) (domain.VaultSigner, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tc, ok := s.cases[caseID]
+	if !ok || tc.FirmID != firmID {
+		return domain.VaultSigner{}, ErrNotFound
+	}
+
+	signers := s.signers[caseID]
+	foundIdx := -1
+	for idx, sg := range signers {
+		if sg.ID == signerID && sg.FirmID == firmID {
+			foundIdx = idx
+			break
+		}
+	}
+	if foundIdx < 0 {
+		return domain.VaultSigner{}, ErrNotFound
+	}
+
+	ch, hasChallenge := s.signerChallenges[signerID]
+	if !hasChallenge {
+		return domain.VaultSigner{}, ErrChallengeMissing
+	}
+	now := time.Now().UTC()
+	if now.After(ch.expiresAt) {
+		delete(s.signerChallenges, signerID)
+		return domain.VaultSigner{}, ErrChallengeExpired
+	}
+
+	signer := signers[foundIdx]
+	msg := ethverify.BuildSignerChallengeMessage(caseID.String(), signer.SignerRole, signer.WalletAddress, ch.nonce, ch.expiresAt)
+	if _, err := ethverify.VerifyEIP191(msg, signature, signer.WalletAddress); err != nil {
+		return domain.VaultSigner{}, ErrSignatureMismatch
+	}
+
+	// Single-use nonce consumed upon successful verification (anti-replay).
+	delete(s.signerChallenges, signerID)
+	sig := strings.TrimSpace(signature)
+	signer.VerificationSignature = &sig
+	signer.VerifiedAt = &now
+	signers[foundIdx] = signer
+	s.signers[caseID] = signers
+
+	verifiedCount := 0
+	for _, sg := range signers {
+		if sg.VerifiedAt != nil {
+			verifiedCount++
+		}
+	}
+	tc.VerifiedSigners = verifiedCount
+	if tc.Status == domain.CaseStatusDraft || tc.Status == domain.CaseStatusOnboarding {
+		tc.Status = domain.CaseStatusVaultPending
+	}
+	tc.UpdatedAt = now
+	s.cases[caseID] = tc
+
+	s.auditLogs = append(s.auditLogs, domain.AuditLog{
+		ID:          uuid.New(),
+		FirmID:      firmID,
+		TrustCaseID: ptr(caseID),
+		ActorUserID: ptr(actorUserID),
+		Action:      "signer.verified",
+		Metadata: map[string]any{
+			"signer_role":    signer.SignerRole,
+			"wallet_address": signer.WalletAddress,
+			"method":         "eip191",
+		},
+		CreatedAt: now,
+	})
+	return signer, nil
+}
+
+func (s *MemorySandboxStore) FinalizeVaultDeployment(_ context.Context, firmID, caseID, actorUserID uuid.UUID, input domain.DeployVaultInput) (domain.Vault, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tc, ok := s.cases[caseID]
+	if !ok || tc.FirmID != firmID {
+		return domain.Vault{}, ErrNotFound
+	}
+	if len(s.vaults[caseID]) == 0 {
+		return domain.Vault{}, ErrUnverifiedSigners
+	}
+	checksumVault, err := ethverify.NormalizeAddress(input.VaultAddress)
+	if err != nil {
+		return domain.Vault{}, ErrInvalidAddress
+	}
+
+	signers := s.signers[caseID]
+	verifiedCount := 0
+	for _, sg := range signers {
+		if sg.VerifiedAt != nil {
+			verifiedCount++
+		}
+	}
+	if verifiedCount < 3 {
+		return domain.Vault{}, ErrUnverifiedSigners
+	}
+
+	chainID := input.ChainID
+	if chainID == 0 {
+		chainID = 84532
+	}
+	threshold := input.Threshold
+	if threshold < 1 {
+		threshold = 2
+	}
+	safeVersion := strings.TrimSpace(input.SafeVersion)
+	if safeVersion == "" {
+		safeVersion = "1.4.1"
+	}
+
+	now := time.Now().UTC()
+	v := s.vaults[caseID][0]
+	v.ChainID = ptr(chainID)
+	v.VaultAddress = checksumVault
+	v.SafeVersion = ptr(safeVersion)
+	v.DeploymentTxHash = ptr(strings.TrimSpace(input.DeploymentTxHash))
+	v.Threshold = threshold
+	v.SignerCount = len(signers)
+	v.IsVerified = true
+	v.UpdatedAt = now
+	s.vaults[caseID][0] = v
+
+	tc.VaultAddress = ptr(checksumVault)
+	tc.ChainID = ptr(chainID)
+	tc.SignerCount = len(signers)
+	tc.VerifiedSigners = verifiedCount
+	tc.Status = domain.CaseStatusActive
+	tc.UpdatedAt = now
+	s.cases[caseID] = tc
+
+	s.auditLogs = append(s.auditLogs, domain.AuditLog{
+		ID:          uuid.New(),
+		FirmID:      firmID,
+		TrustCaseID: ptr(caseID),
+		ActorUserID: ptr(actorUserID),
+		Action:      "vault.deployed",
+		Metadata: map[string]any{
+			"chain_id":           chainID,
+			"vault_address":      checksumVault,
+			"safe_version":       safeVersion,
+			"threshold":          threshold,
+			"signer_count":       len(signers),
+			"platform_keys_held": 0,
+		},
+		CreatedAt: now,
+	})
+	return v, nil
+}
+
+func (s *MemorySandboxStore) GetVaultByID(_ context.Context, firmID, caseID, vaultID uuid.UUID) (domain.Vault, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	tc, ok := s.cases[caseID]
+	if !ok || tc.FirmID != firmID {
+		return domain.Vault{}, ErrNotFound
+	}
+	for _, v := range s.vaults[caseID] {
+		if v.ID == vaultID && v.FirmID == firmID {
+			return v, nil
+		}
+	}
+	return domain.Vault{}, ErrNotFound
 }
 
 func (s *MemorySandboxStore) ListAuditLogs(_ context.Context, firmID uuid.UUID, limit int) ([]domain.AuditLog, error) {

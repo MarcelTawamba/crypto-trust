@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/marceltawamba/crypto-trust/apps/api/internal/ethrpc"
 	"github.com/marceltawamba/crypto-trust/apps/api/internal/httpapi"
 	"github.com/marceltawamba/crypto-trust/apps/api/internal/store"
 )
@@ -60,8 +61,17 @@ func main() {
 		}
 	}
 
+	evmRPCURL := strings.TrimSpace(os.Getenv("EVM_RPC_URL"))
+	balanceReader := ethrpc.NewBalanceReader(evmRPCURL)
+	if evmRPCURL != "" {
+		logger.Info("eth_balance_reader_initialized", "source", "live_rpc")
+	} else {
+		logger.Info("eth_balance_reader_initialized", "source", "sandbox_simulated")
+	}
+
 	router := httpapi.NewRouter(httpapi.Config{
 		Store:              dataStore,
+		BalanceReader:      balanceReader,
 		Logger:             logger,
 		SandboxMode:        sandboxMode,
 		AllowedCORSOrigins: origins,

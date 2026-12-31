@@ -17,6 +17,11 @@ var (
 	ErrInvalidTransition = errors.New("invalid trust case status transition")
 	ErrInvitationExpired = errors.New("invitation has expired")
 	ErrInvitationUsed    = errors.New("invitation has already been accepted")
+	ErrChallengeMissing  = errors.New("no active verification challenge for signer")
+	ErrChallengeExpired  = errors.New("verification challenge has expired")
+	ErrSignatureMismatch = errors.New("signature verification failed for wallet address")
+	ErrUnverifiedSigners = errors.New("all required signers must be EIP-191 verified before vault deployment")
+	ErrInvalidAddress    = errors.New("invalid Ethereum address")
 )
 
 // GenerateInviteToken creates a 256-bit cryptographically random URL-safe token
@@ -28,6 +33,15 @@ func GenerateInviteToken() (rawToken string, tokenHash string, err error) {
 	}
 	rawToken = base64.RawURLEncoding.EncodeToString(b)
 	return rawToken, HashInviteToken(rawToken), nil
+}
+
+// GenerateChallengeNonce creates a 128-bit single-use random hex nonce.
+func GenerateChallengeNonce() (string, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
 }
 
 // HashInviteToken returns the lowercase SHA-256 hex digest of a raw invite token.
@@ -52,6 +66,10 @@ type Store interface {
 	AddAssetInventory(ctx context.Context, firmID, caseID, actorUserID uuid.UUID, input domain.CreateAssetInventoryInput) (domain.AssetInventoryItem, error)
 	DeleteAssetInventory(ctx context.Context, firmID, caseID, assetID, actorUserID uuid.UUID) error
 	UpdateSignerEncryptedHint(ctx context.Context, firmID, caseID, signerID, actorUserID uuid.UUID, input domain.UpdateSignerEncryptedHintInput) (domain.VaultSigner, error)
+	IssueSignerChallenge(ctx context.Context, firmID, caseID, actorUserID uuid.UUID, input domain.SignerChallengeInput) (domain.SignerChallengeResponse, error)
+	VerifySignerSignature(ctx context.Context, firmID, caseID, signerID, actorUserID uuid.UUID, signature string) (domain.VaultSigner, error)
+	FinalizeVaultDeployment(ctx context.Context, firmID, caseID, actorUserID uuid.UUID, input domain.DeployVaultInput) (domain.Vault, error)
+	GetVaultByID(ctx context.Context, firmID, caseID, vaultID uuid.UUID) (domain.Vault, error)
 	ListAuditLogs(ctx context.Context, firmID uuid.UUID, limit int) ([]domain.AuditLog, error)
 	AppendAuditLog(ctx context.Context, entry domain.AuditLog) (domain.AuditLog, error)
 }

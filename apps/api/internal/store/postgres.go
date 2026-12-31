@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/marceltawamba/crypto-trust/apps/api/internal/domain"
+	"github.com/marceltawamba/crypto-trust/apps/api/internal/ethverify"
 )
 
 // PostgresStore backs the Store interface using PostgreSQL via pgxpool.
@@ -697,6 +698,278 @@ func (s *PostgresStore) UpdateSignerEncryptedHint(ctx context.Context, firmID, c
 		return domain.VaultSigner{}, err
 	}
 	return sg, nil
+}
+
+func (s *PostgresStore) IssueSignerChallenge(ctx context.Context, firmID, caseID, actorUserID uuid.UUID, input domain.SignerChallengeInput) (domain.SignerChallengeResponse, error) {
+	checksumAddr, err := ethverify.NormalizeAddress(input.WalletAddress)
+	if err != nil {
+		return domain.SignerChallengeResponse{}, ErrInvalidAddress
+	}
+	chainID := input.ChainID
+	if chainID == 0 {
+		chainID = 84532
+	}
+	signerType := strings.TrimSpace(input.SignerType)
+	if signerType == "" {
+		signerType = "hardware_wallet"
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return domain.SignerChallengeResponse{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var exists bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM trust_cases WHERE firm_id = $1 AND id = $2)`, firmID, caseID).Scan(&exists); err != nil {
+		return domain.SignerChallengeResponse{}, err
+	}
+	if !exists {
+		return domain.SignerChallengeResponse{}, ErrNotFound
+	}
+
+	var vaultID uuid.UUID
+	err = tx.QueryRow(ctx, `SELECT id FROM vaults WHERE firm_id = $1 AND trust_case_id = $2 ORDER BY created_at ASC LIMIT 1`, firmID, caseID).Scan(&vaultID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		pendingAddr := "pending-safe-" + caseID.String()[:8]
+		if err := tx.QueryRow(ctx, `
+			INSERT INTO vaults (firm_id, trust_case_id, chain_family, chain_id, vault_address, safe_version, threshold, signer_count, is_verified)
+			VALUES ($1, $2, 'evm', $3, $4, '1.4.1', 2, 3, false)
+			RETURNING id
+		`, firmID, caseID, chainID, pendingAddr).Scan(&vaultID); err != nil {
+			return domain.SignerChallengeResponse{}, err
+		}
+	} else if err != nil {
+		return domain.SignerChallengeResponse{}, err
+	}
+
+	nonce, err := GenerateChallengeNonce()
+	if err != nil {
+		return domain.SignerChallengeResponse{}, err
+	}
+	expiresAt := time.Now().UTC().Add(15 * time.Minute).Truncate(time.Second)
+
+	var labelPtr *string
+	if l := strings.TrimSpace(input.HardwareLabel); l != "" {
+		labelPtr = &l
+	}
+
+	var signer domain.VaultSigner
+	err = tx.QueryRow(ctx, `SELECT id FROM vault_signers WHERE firm_id = $1 AND vault_id = $2 AND signer_role = $3`, firmID, vaultID, input.SignerRole).Scan(&signer.ID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = tx.QueryRow(ctx, `
+			INSERT INTO vault_signers (firm_id, vault_id, signer_role, signer_type, wallet_address, hardware_label, verification_nonce, verification_expires_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+			RETURNING id, firm_id, vault_id, user_id, signer_role, signer_type, wallet_address, hardware_label, verification_signature, verified_at, created_at
+		`, firmID, vaultID, input.SignerRole, signerType, checksumAddr, labelPtr, nonce, expiresAt).Scan(
+			&signer.ID, &signer.FirmID, &signer.VaultID, &signer.UserID,
+			&signer.SignerRole, &signer.SignerType, &signer.WalletAddress,
+			&signer.HardwareLabel, &signer.VerificationSignature, &signer.VerifiedAt, &signer.CreatedAt,
+		)
+	} else if err == nil {
+		err = tx.QueryRow(ctx, `
+			UPDATE vault_signers
+			SET wallet_address = $3, signer_type = $4, hardware_label = COALESCE($5, hardware_label),
+			    verification_nonce = $6, verification_expires_at = $7,
+			    verified_at = CASE WHEN lower(wallet_address) = lower($3) THEN verified_at ELSE NULL END,
+			    verification_signature = CASE WHEN lower(wallet_address) = lower($3) THEN verification_signature ELSE NULL END
+			WHERE firm_id = $1 AND id = $2
+			RETURNING id, firm_id, vault_id, user_id, signer_role, signer_type, wallet_address, hardware_label, verification_signature, verified_at, created_at
+		`, firmID, signer.ID, checksumAddr, signerType, labelPtr, nonce, expiresAt).Scan(
+			&signer.ID, &signer.FirmID, &signer.VaultID, &signer.UserID,
+			&signer.SignerRole, &signer.SignerType, &signer.WalletAddress,
+			&signer.HardwareLabel, &signer.VerificationSignature, &signer.VerifiedAt, &signer.CreatedAt,
+		)
+	}
+	if err != nil {
+		return domain.SignerChallengeResponse{}, err
+	}
+
+	meta, _ := json.Marshal(map[string]any{"signer_role": signer.SignerRole, "wallet_address": signer.WalletAddress})
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO audit_logs (firm_id, trust_case_id, actor_user_id, action, metadata)
+		VALUES ($1, $2, $3, 'signer.challenge_issued', $4)
+	`, firmID, caseID, actorUserID, meta); err != nil {
+		return domain.SignerChallengeResponse{}, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return domain.SignerChallengeResponse{}, err
+	}
+	msg := ethverify.BuildSignerChallengeMessage(caseID.String(), signer.SignerRole, signer.WalletAddress, nonce, expiresAt)
+	return domain.SignerChallengeResponse{
+		Signer:           signer,
+		ChallengeMessage: msg,
+		Nonce:            nonce,
+		ExpiresAt:        expiresAt,
+	}, nil
+}
+
+func (s *PostgresStore) VerifySignerSignature(ctx context.Context, firmID, caseID, signerID, actorUserID uuid.UUID, signature string) (domain.VaultSigner, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return domain.VaultSigner{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var signer domain.VaultSigner
+	var nonce *string
+	var expiresAt *time.Time
+	err = tx.QueryRow(ctx, `
+		SELECT vs.id, vs.firm_id, vs.vault_id, vs.signer_role, vs.wallet_address, vs.verification_nonce, vs.verification_expires_at
+		FROM vault_signers vs
+		JOIN vaults v ON v.id = vs.vault_id AND v.firm_id = $1
+		WHERE vs.firm_id = $1 AND v.trust_case_id = $2 AND vs.id = $3
+		FOR UPDATE OF vs
+	`, firmID, caseID, signerID).Scan(
+		&signer.ID, &signer.FirmID, &signer.VaultID, &signer.SignerRole, &signer.WalletAddress, &nonce, &expiresAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.VaultSigner{}, ErrNotFound
+	}
+	if err != nil {
+		return domain.VaultSigner{}, err
+	}
+	if nonce == nil || *nonce == "" || expiresAt == nil {
+		return domain.VaultSigner{}, ErrChallengeMissing
+	}
+	if time.Now().UTC().After(*expiresAt) {
+		_, _ = tx.Exec(ctx, `UPDATE vault_signers SET verification_nonce = NULL, verification_expires_at = NULL WHERE firm_id = $1 AND id = $2`, firmID, signerID)
+		_ = tx.Commit(ctx)
+		return domain.VaultSigner{}, ErrChallengeExpired
+	}
+
+	msg := ethverify.BuildSignerChallengeMessage(caseID.String(), signer.SignerRole, signer.WalletAddress, *nonce, *expiresAt)
+	if _, err := ethverify.VerifyEIP191(msg, signature, signer.WalletAddress); err != nil {
+		return domain.VaultSigner{}, ErrSignatureMismatch
+	}
+
+	sig := strings.TrimSpace(signature)
+	err = tx.QueryRow(ctx, `
+		UPDATE vault_signers
+		SET verification_signature = $3, verified_at = now(), verification_nonce = NULL, verification_expires_at = NULL
+		WHERE firm_id = $1 AND id = $2
+		RETURNING id, firm_id, vault_id, user_id, signer_role, signer_type, wallet_address, hardware_label, verification_signature, verified_at, created_at
+	`, firmID, signerID, sig).Scan(
+		&signer.ID, &signer.FirmID, &signer.VaultID, &signer.UserID,
+		&signer.SignerRole, &signer.SignerType, &signer.WalletAddress,
+		&signer.HardwareLabel, &signer.VerificationSignature, &signer.VerifiedAt, &signer.CreatedAt,
+	)
+	if err != nil {
+		return domain.VaultSigner{}, err
+	}
+
+	_, _ = tx.Exec(ctx, `
+		UPDATE trust_cases SET status = 'vault_pending', updated_at = now()
+		WHERE firm_id = $1 AND id = $2 AND status IN ('draft', 'onboarding')
+	`, firmID, caseID)
+
+	meta, _ := json.Marshal(map[string]any{"signer_role": signer.SignerRole, "wallet_address": signer.WalletAddress, "method": "eip191"})
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO audit_logs (firm_id, trust_case_id, actor_user_id, action, metadata)
+		VALUES ($1, $2, $3, 'signer.verified', $4)
+	`, firmID, caseID, actorUserID, meta); err != nil {
+		return domain.VaultSigner{}, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return domain.VaultSigner{}, err
+	}
+	return signer, nil
+}
+
+func (s *PostgresStore) FinalizeVaultDeployment(ctx context.Context, firmID, caseID, actorUserID uuid.UUID, input domain.DeployVaultInput) (domain.Vault, error) {
+	checksumVault, err := ethverify.NormalizeAddress(input.VaultAddress)
+	if err != nil {
+		return domain.Vault{}, ErrInvalidAddress
+	}
+	chainID := input.ChainID
+	if chainID == 0 {
+		chainID = 84532
+	}
+	threshold := input.Threshold
+	if threshold < 1 {
+		threshold = 2
+	}
+	safeVersion := strings.TrimSpace(input.SafeVersion)
+	if safeVersion == "" {
+		safeVersion = "1.4.1"
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return domain.Vault{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var verifiedCount int
+	if err := tx.QueryRow(ctx, `
+		SELECT COUNT(*) FROM vault_signers vs
+		JOIN vaults v ON v.id = vs.vault_id AND v.firm_id = $1
+		WHERE vs.firm_id = $1 AND v.trust_case_id = $2 AND vs.verified_at IS NOT NULL
+	`, firmID, caseID).Scan(&verifiedCount); err != nil {
+		return domain.Vault{}, err
+	}
+	if verifiedCount < 3 {
+		return domain.Vault{}, ErrUnverifiedSigners
+	}
+
+	var v domain.Vault
+	err = tx.QueryRow(ctx, `
+		UPDATE vaults
+		SET chain_id = $3, vault_address = $4, safe_version = $5, deployment_tx_hash = $6, threshold = $7, signer_count = $8, is_verified = true, updated_at = now()
+		WHERE firm_id = $1 AND trust_case_id = $2
+		RETURNING id, firm_id, trust_case_id, chain_family, chain_id, vault_address, descriptor, safe_version, deployment_tx_hash, threshold, signer_count, is_verified, created_at, updated_at
+	`, firmID, caseID, chainID, checksumVault, safeVersion, strings.TrimSpace(input.DeploymentTxHash), threshold, verifiedCount).Scan(
+		&v.ID, &v.FirmID, &v.TrustCaseID, &v.ChainFamily, &v.ChainID, &v.VaultAddress,
+		&v.Descriptor, &v.SafeVersion, &v.DeploymentTxHash, &v.Threshold, &v.SignerCount,
+		&v.IsVerified, &v.CreatedAt, &v.UpdatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.Vault{}, ErrNotFound
+	}
+	if err != nil {
+		return domain.Vault{}, err
+	}
+
+	_, _ = tx.Exec(ctx, `UPDATE trust_cases SET status = 'active', updated_at = now() WHERE firm_id = $1 AND id = $2`, firmID, caseID)
+
+	meta, _ := json.Marshal(map[string]any{
+		"chain_id":           chainID,
+		"vault_address":      checksumVault,
+		"safe_version":       safeVersion,
+		"threshold":          threshold,
+		"signer_count":       verifiedCount,
+		"platform_keys_held": 0,
+	})
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO audit_logs (firm_id, trust_case_id, actor_user_id, action, metadata)
+		VALUES ($1, $2, $3, 'vault.deployed', $4)
+	`, firmID, caseID, actorUserID, meta); err != nil {
+		return domain.Vault{}, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return domain.Vault{}, err
+	}
+	return v, nil
+}
+
+func (s *PostgresStore) GetVaultByID(ctx context.Context, firmID, caseID, vaultID uuid.UUID) (domain.Vault, error) {
+	var v domain.Vault
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, firm_id, trust_case_id, chain_family, chain_id, vault_address, descriptor, safe_version, deployment_tx_hash, threshold, signer_count, is_verified, created_at, updated_at
+		FROM vaults
+		WHERE firm_id = $1 AND trust_case_id = $2 AND id = $3
+	`, firmID, caseID, vaultID).Scan(
+		&v.ID, &v.FirmID, &v.TrustCaseID, &v.ChainFamily, &v.ChainID, &v.VaultAddress,
+		&v.Descriptor, &v.SafeVersion, &v.DeploymentTxHash, &v.Threshold, &v.SignerCount,
+		&v.IsVerified, &v.CreatedAt, &v.UpdatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.Vault{}, ErrNotFound
+	}
+	return v, err
 }
 
 func (s *PostgresStore) ListAuditLogs(ctx context.Context, firmID uuid.UUID, limit int) ([]domain.AuditLog, error) {

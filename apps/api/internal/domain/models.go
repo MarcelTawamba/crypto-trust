@@ -298,6 +298,44 @@ type UpdateSignerEncryptedHintInput struct {
 	EncryptedLocationHint *EncryptedEnvelope `json:"encrypted_location_hint"`
 }
 
+type SignerChallengeInput struct {
+	SignerRole    string `json:"signer_role"`
+	SignerType    string `json:"signer_type"`
+	WalletAddress string `json:"wallet_address"`
+	HardwareLabel string `json:"hardware_label"`
+	ChainID       int    `json:"chain_id"`
+}
+
+type SignerChallengeResponse struct {
+	Signer           VaultSigner `json:"signer"`
+	ChallengeMessage string      `json:"challenge_message"`
+	Nonce            string      `json:"nonce"`
+	ExpiresAt        time.Time   `json:"expires_at"`
+}
+
+type VerifySignerInput struct {
+	Signature string `json:"signature"`
+}
+
+type DeployVaultInput struct {
+	ChainID          int    `json:"chain_id"`
+	VaultAddress     string `json:"vault_address"`
+	SafeVersion      string `json:"safe_version"`
+	DeploymentTxHash string `json:"deployment_tx_hash"`
+	Threshold        int    `json:"threshold"`
+}
+
+type VaultBalanceResponse struct {
+	VaultID      uuid.UUID `json:"vault_id"`
+	VaultAddress string    `json:"vault_address"`
+	ChainID      int       `json:"chain_id"`
+	ETHBalance   string    `json:"eth_balance"`
+	USDCBalance  string    `json:"usdc_balance"`
+	Source       string    `json:"source"`
+	CheckedAt    time.Time `json:"checked_at"`
+	RPCError     *string   `json:"rpc_error,omitempty"`
+}
+
 type Document struct {
 	ID                uuid.UUID  `json:"id"`
 	FirmID            uuid.UUID  `json:"firm_id"`

@@ -12,16 +12,29 @@ import (
 	"github.com/google/uuid"
 	"github.com/marceltawamba/crypto-trust/apps/api/internal/auth"
 	"github.com/marceltawamba/crypto-trust/apps/api/internal/domain"
+	"github.com/marceltawamba/crypto-trust/apps/api/internal/ethrpc"
 	"github.com/marceltawamba/crypto-trust/apps/api/internal/store"
 )
 
 type Handlers struct {
-	store       store.Store
-	logger      *slog.Logger
-	sandboxMode bool
+	store         store.Store
+	balanceReader *ethrpc.BalanceReader
+	logger        *slog.Logger
+	sandboxMode   bool
 }
 
 var (
+	validSignerRoles = map[string]bool{
+		"grantor_primary":   true,
+		"grantor_backup":    true,
+		"successor_trustee": true,
+		"backup_advisor":    true,
+	}
+	validSignerTypes = map[string]bool{
+		"hardware_wallet": true,
+		"passkey":         true,
+		"eoa":             true,
+	}
 	validTopologies = map[string]bool{
 		domain.TopologyGrantorMajority:      true,
 		domain.TopologyCollaborativeAdvisor: true,
@@ -398,6 +411,131 @@ func (h *Handlers) TestSecretScan(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
+func (h *Handlers) IssueSignerChallenge(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "missing principal")
+		return
+	}
+	caseID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", "trust case id must be a valid UUID")
+		return
+	}
+
+	var input domain.SignerChallengeInput
+	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", "request body must be valid JSON")
+		return
+	}
+	if !validSignerRoles[input.SignerRole] {
+		writeError(w, http.StatusUnprocessableEntity, "validation_error", "invalid signer_role")
+		return
+	}
+	if input.SignerType != "" && !validSignerTypes[input.SignerType] {
+		writeError(w, http.StatusUnprocessableEntity, "validation_error", "invalid signer_type")
+		return
+	}
+
+	resp, err := h.store.IssueSignerChallenge(r.Context(), p.FirmID, caseID, p.UserID, input)
+	if err != nil {
+		h.handleStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, resp)
+}
+
+func (h *Handlers) VerifySignerSignature(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "missing principal")
+		return
+	}
+	caseID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", "trust case id must be a valid UUID")
+		return
+	}
+	signerID, err := uuid.Parse(chi.URLParam(r, "signerId"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", "signer id must be a valid UUID")
+		return
+	}
+
+	var input domain.VerifySignerInput
+	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", "request body must be valid JSON")
+		return
+	}
+	if strings.TrimSpace(input.Signature) == "" {
+		writeError(w, http.StatusUnprocessableEntity, "validation_error", "signature is required")
+		return
+	}
+
+	signer, err := h.store.VerifySignerSignature(r.Context(), p.FirmID, caseID, signerID, p.UserID, input.Signature)
+	if err != nil {
+		h.handleStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, signer)
+}
+
+func (h *Handlers) DeployVault(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "missing principal")
+		return
+	}
+	caseID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", "trust case id must be a valid UUID")
+		return
+	}
+
+	var input domain.DeployVaultInput
+	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", "request body must be valid JSON")
+		return
+	}
+	txHash := strings.TrimSpace(input.DeploymentTxHash)
+	if len(txHash) != 66 || !strings.HasPrefix(txHash, "0x") {
+		writeError(w, http.StatusUnprocessableEntity, "validation_error", "deployment_tx_hash must be a 0x-prefixed 64-hex hash")
+		return
+	}
+
+	vault, err := h.store.FinalizeVaultDeployment(r.Context(), p.FirmID, caseID, p.UserID, input)
+	if err != nil {
+		h.handleStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, vault)
+}
+
+func (h *Handlers) GetVaultBalance(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "missing principal")
+		return
+	}
+	caseID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", "trust case id must be a valid UUID")
+		return
+	}
+	vaultID, err := uuid.Parse(chi.URLParam(r, "vaultId"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", "vault id must be a valid UUID")
+		return
+	}
+	vault, err := h.store.GetVaultByID(r.Context(), p.FirmID, caseID, vaultID)
+	if err != nil {
+		h.handleStoreErr(w, err)
+		return
+	}
+	bal := h.balanceReader.ReadVaultBalance(r.Context(), vault)
+	writeJSON(w, http.StatusOK, bal)
+}
+
 func (h *Handlers) handleStoreErr(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, store.ErrNotFound):
@@ -408,6 +546,16 @@ func (h *Handlers) handleStoreErr(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusGone, "invitation_expired", err.Error())
 	case errors.Is(err, store.ErrInvitationUsed):
 		writeError(w, http.StatusGone, "invitation_already_accepted", err.Error())
+	case errors.Is(err, store.ErrChallengeMissing):
+		writeError(w, http.StatusUnprocessableEntity, "challenge_missing", err.Error())
+	case errors.Is(err, store.ErrChallengeExpired):
+		writeError(w, http.StatusGone, "challenge_expired", err.Error())
+	case errors.Is(err, store.ErrSignatureMismatch):
+		writeError(w, http.StatusUnprocessableEntity, "signature_mismatch", err.Error())
+	case errors.Is(err, store.ErrUnverifiedSigners):
+		writeError(w, http.StatusUnprocessableEntity, "unverified_signers", err.Error())
+	case errors.Is(err, store.ErrInvalidAddress):
+		writeError(w, http.StatusUnprocessableEntity, "invalid_address", err.Error())
 	default:
 		h.logger.Error("store_error", "error", err.Error())
 		writeError(w, http.StatusInternalServerError, "internal_error", "an internal error occurred")

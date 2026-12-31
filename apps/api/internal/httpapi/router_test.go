@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -10,6 +11,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ethereum/go-ethereum/accounts"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/marceltawamba/crypto-trust/apps/api/internal/store"
 )
 
@@ -320,6 +323,148 @@ func TestUpdateSignerEncryptedHint(t *testing.T) {
 	r.ServeHTTP(okRec, okReq)
 	if okRec.Code != http.StatusOK {
 		t.Fatalf("valid envelope = %d, want 200 (%s)", okRec.Code, okRec.Body.String())
+	}
+}
+
+func TestPhase3EIP191FlowDeployAndBalance(t *testing.T) {
+	r := newTestRouter()
+
+	// 1. Create fresh trust case.
+	createReq := httptest.NewRequest(http.MethodPost, "/api/v1/trust-cases", bytes.NewBufferString(
+		`{"trust_name":"The Phase 3 Crypto Safe Trust","governing_state":"TX","key_topology":"grantor_majority_2_of_3"}`,
+	))
+	createReq.Header.Set("X-Sandbox-Firm", "apex-estate-counsel")
+	createRec := httptest.NewRecorder()
+	r.ServeHTTP(createRec, createReq)
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("create case = %d %s", createRec.Code, createRec.Body.String())
+	}
+	var tc struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(createRec.Body.Bytes(), &tc)
+
+	roles := []string{"grantor_primary", "grantor_backup", "successor_trustee"}
+	badKey, _ := crypto.GenerateKey()
+
+	for i, role := range roles {
+		key, err := crypto.GenerateKey()
+		if err != nil {
+			t.Fatalf("generate key %d: %v", i, err)
+		}
+		addr := crypto.PubkeyToAddress(key.PublicKey).Hex()
+
+		// Issue challenge.
+		chReq := httptest.NewRequest(http.MethodPost, "/api/v1/trust-cases/"+tc.ID+"/signers/challenge", bytes.NewBufferString(
+			`{"signer_role":"`+role+`","signer_type":"hardware_wallet","wallet_address":"`+addr+`","hardware_label":"Test Device","chain_id":84532}`,
+		))
+		chReq.Header.Set("X-Sandbox-Firm", "apex-estate-counsel")
+		chRec := httptest.NewRecorder()
+		r.ServeHTTP(chRec, chReq)
+		if chRec.Code != http.StatusCreated {
+			t.Fatalf("challenge %s = %d %s", role, chRec.Code, chRec.Body.String())
+		}
+		var chResp struct {
+			Signer struct {
+				ID string `json:"id"`
+			} `json:"signer"`
+			ChallengeMessage string `json:"challenge_message"`
+		}
+		_ = json.Unmarshal(chRec.Body.Bytes(), &chResp)
+
+		hash := accounts.TextHash([]byte(chResp.ChallengeMessage))
+
+		// Wrong signer MUST fail with 422.
+		if i == 0 {
+			badSig, _ := crypto.Sign(hash, badKey)
+			badSig[64] += 27
+			badReq := httptest.NewRequest(http.MethodPost, "/api/v1/trust-cases/"+tc.ID+"/signers/"+chResp.Signer.ID+"/verify", bytes.NewBufferString(
+				`{"signature":"0x`+hex.EncodeToString(badSig)+`"}`,
+			))
+			badReq.Header.Set("X-Sandbox-Firm", "apex-estate-counsel")
+			badRec := httptest.NewRecorder()
+			r.ServeHTTP(badRec, badReq)
+			if badRec.Code != http.StatusUnprocessableEntity {
+				t.Fatalf("wrong signer = %d, want 422", badRec.Code)
+			}
+		}
+
+		// Valid signature MUST succeed with 200.
+		sig, _ := crypto.Sign(hash, key)
+		sig[64] += 27
+		sigHex := "0x" + hex.EncodeToString(sig)
+		verReq := httptest.NewRequest(http.MethodPost, "/api/v1/trust-cases/"+tc.ID+"/signers/"+chResp.Signer.ID+"/verify", bytes.NewBufferString(
+			`{"signature":"`+sigHex+`"}`,
+		))
+		verReq.Header.Set("X-Sandbox-Firm", "apex-estate-counsel")
+		verRec := httptest.NewRecorder()
+		r.ServeHTTP(verRec, verReq)
+		if verRec.Code != http.StatusOK {
+			t.Fatalf("verify %s = %d %s", role, verRec.Code, verRec.Body.String())
+		}
+
+		// Replaying consumed signature MUST fail with 422 (challenge_missing).
+		if i == 0 {
+			repReq := httptest.NewRequest(http.MethodPost, "/api/v1/trust-cases/"+tc.ID+"/signers/"+chResp.Signer.ID+"/verify", bytes.NewBufferString(
+				`{"signature":"`+sigHex+`"}`,
+			))
+			repReq.Header.Set("X-Sandbox-Firm", "apex-estate-counsel")
+			repRec := httptest.NewRecorder()
+			r.ServeHTTP(repRec, repReq)
+			if repRec.Code != http.StatusUnprocessableEntity {
+				t.Fatalf("replay verify = %d, want 422", repRec.Code)
+			}
+		}
+
+		// Attempting deploy before all 3 signers are verified MUST fail with 422.
+		if i == 1 {
+			earlyReq := httptest.NewRequest(http.MethodPost, "/api/v1/trust-cases/"+tc.ID+"/vaults/deploy", bytes.NewBufferString(
+				`{"chain_id":84532,"vault_address":"0x8888888888888888888888888888888888888888","safe_version":"1.4.1","deployment_tx_hash":"0x1111111111111111111111111111111111111111111111111111111111111111","threshold":2}`,
+			))
+			earlyReq.Header.Set("X-Sandbox-Firm", "apex-estate-counsel")
+			earlyRec := httptest.NewRecorder()
+			r.ServeHTTP(earlyRec, earlyReq)
+			if earlyRec.Code != http.StatusUnprocessableEntity {
+				t.Fatalf("early deploy = %d, want 422", earlyRec.Code)
+			}
+		}
+	}
+
+	// Deploy after all 3 signers verified -> 200.
+	depReq := httptest.NewRequest(http.MethodPost, "/api/v1/trust-cases/"+tc.ID+"/vaults/deploy", bytes.NewBufferString(
+		`{"chain_id":84532,"vault_address":"0x8888888888888888888888888888888888888888","safe_version":"1.4.1","deployment_tx_hash":"0x1111111111111111111111111111111111111111111111111111111111111111","threshold":2}`,
+	))
+	depReq.Header.Set("X-Sandbox-Firm", "apex-estate-counsel")
+	depRec := httptest.NewRecorder()
+	r.ServeHTTP(depRec, depReq)
+	if depRec.Code != http.StatusOK {
+		t.Fatalf("deploy = %d %s", depRec.Code, depRec.Body.String())
+	}
+	var deployed struct {
+		ID         string `json:"id"`
+		IsVerified bool   `json:"is_verified"`
+	}
+	_ = json.Unmarshal(depRec.Body.Bytes(), &deployed)
+	if !deployed.IsVerified {
+		t.Fatal("expected deployed vault is_verified=true")
+	}
+
+	// Read-only balance check (same tenant -> 200).
+	balReq := httptest.NewRequest(http.MethodGet, "/api/v1/trust-cases/"+tc.ID+"/vaults/"+deployed.ID+"/balance", nil)
+	balReq.Header.Set("X-Sandbox-Firm", "apex-estate-counsel")
+	balRec := httptest.NewRecorder()
+	r.ServeHTTP(balRec, balReq)
+	if balRec.Code != http.StatusOK {
+		t.Fatalf("balance = %d %s", balRec.Code, balRec.Body.String())
+	}
+
+	// Cross-tenant balance check -> 404.
+	xBalReq := httptest.NewRequest(http.MethodGet, "/api/v1/trust-cases/"+tc.ID+"/vaults/"+deployed.ID+"/balance", nil)
+	xBalReq.Header.Set("X-Sandbox-Firm", "harbor-trust-fiduciary")
+	xBalRec := httptest.NewRecorder()
+	r.ServeHTTP(xBalRec, xBalReq)
+	if xBalRec.Code != http.StatusNotFound {
+		t.Fatalf("cross-tenant balance = %d, want 404", xBalRec.Code)
 	}
 }
 

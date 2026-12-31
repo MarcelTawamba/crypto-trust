@@ -220,3 +220,43 @@ export interface HealthResponse {
   zero_custody_guardrail: string;
   platform_keys_held: number;
 }
+
+export type SignerRole =
+  | 'grantor_primary'
+  | 'grantor_backup'
+  | 'successor_trustee'
+  | 'backup_advisor';
+
+export interface SignerChallengeInput {
+  signer_role: SignerRole;
+  signer_type: 'hardware_wallet' | 'passkey' | 'eoa';
+  wallet_address: string;
+  hardware_label?: string;
+  chain_id?: number;
+}
+
+export interface SignerChallengeResponse {
+  signer: VaultSigner;
+  challenge_message: string;
+  nonce: string;
+  expires_at: string;
+}
+
+export interface DeployVaultInput {
+  chain_id: number;
+  vault_address: string;
+  safe_version: string;
+  deployment_tx_hash: string;
+  threshold: number;
+}
+
+export interface VaultBalanceResponse {
+  vault_id: string;
+  vault_address: string;
+  chain_id: number;
+  eth_balance: string;
+  usdc_balance: string;
+  source: 'live_rpc' | 'sandbox_simulated';
+  checked_at: string;
+  rpc_error?: string;
+}
