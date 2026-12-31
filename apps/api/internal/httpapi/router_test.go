@@ -503,6 +503,133 @@ func TestCannotManuallyActivateCaseWithoutVerifiedVault(t *testing.T) {
 	}
 }
 
+func TestStateMachineLockoutsAndConservation(t *testing.T) {
+	r := newTestRouter()
+	apexVanceID := "cccc1111-1111-4111-8111-000000000001"
+	apexVanceSignerID := "eeee1111-1111-4111-8111-000000000001"
+	apexOkonkwoID := "cccc1111-1111-4111-8111-000000000002"
+	apexChenID := "cccc1111-1111-4111-8111-000000000003"
+
+	doReq := func(method, path, body, firm string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, bytes.NewBufferString(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Sandbox-Firm", firm)
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Cross-screen conservation across both seeded firms.
+	for _, firm := range []string{"apex-estate-counsel", "harbor-trust-fiduciary"} {
+		listRec := doReq(http.MethodGet, "/api/v1/trust-cases", "", firm)
+		if listRec.Code != http.StatusOK {
+			t.Fatalf("list %s = %d", firm, listRec.Code)
+		}
+		var listResp struct {
+			TrustCases []struct {
+				ID              string `json:"id"`
+				Status          string `json:"status"`
+				VerifiedSigners int    `json:"verified_signers"`
+			} `json:"trust_cases"`
+		}
+		_ = json.Unmarshal(listRec.Body.Bytes(), &listResp)
+		for _, tc := range listResp.TrustCases {
+			detRec := doReq(http.MethodGet, "/api/v1/trust-cases/"+tc.ID, "", firm)
+			if detRec.Code != http.StatusOK {
+				t.Fatalf("detail %s/%s = %d", firm, tc.ID, detRec.Code)
+			}
+			var detResp struct {
+				Vaults []struct {
+					IsVerified bool `json:"is_verified"`
+				} `json:"vaults"`
+				Signers []struct {
+					VerifiedAt *string `json:"verified_at"`
+				} `json:"signers"`
+			}
+			_ = json.Unmarshal(detRec.Body.Bytes(), &detResp)
+			actualVerified := 0
+			for _, sg := range detResp.Signers {
+				if sg.VerifiedAt != nil {
+					actualVerified++
+				}
+			}
+			if tc.VerifiedSigners != actualVerified {
+				t.Fatalf("conservation mismatch %s/%s: list=%d detail=%d", firm, tc.ID, tc.VerifiedSigners, actualVerified)
+			}
+			if tc.Status == "active" {
+				hasV := false
+				for _, v := range detResp.Vaults {
+					if v.IsVerified {
+						hasV = true
+					}
+				}
+				if !hasV {
+					t.Fatalf("active case %s/%s lacks verified vault", firm, tc.ID)
+				}
+			}
+		}
+	}
+
+	// 2. onboarding -> vault_pending with 0 signers returns 422 signers_required.
+	rec := doReq(http.MethodPatch, "/api/v1/trust-cases/"+apexChenID+"/status", `{"status":"vault_pending"}`, "apex-estate-counsel")
+	if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), "signers_required") {
+		t.Fatalf("chen onboarding->vault_pending = %d %s, want 422 signers_required", rec.Code, rec.Body.String())
+	}
+
+	// 3. Duplicate wallet address across different signer roles returns 409 duplicate_signer_address.
+	rec = doReq(http.MethodPost, "/api/v1/trust-cases/"+apexOkonkwoID+"/signers/challenge",
+		`{"signer_role":"successor_trustee","signer_type":"hardware_wallet","wallet_address":"0x1111111111111111111111111111111111111111"}`,
+		"apex-estate-counsel")
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "duplicate_signer_address") {
+		t.Fatalf("dup signer = %d %s, want 409 duplicate_signer_address", rec.Code, rec.Body.String())
+	}
+
+	// 4. Already-verified vault (Vance) rejects signer challenge and redeploy with 409.
+	rec = doReq(http.MethodPost, "/api/v1/trust-cases/"+apexVanceID+"/signers/challenge",
+		`{"signer_role":"grantor_primary","signer_type":"hardware_wallet","wallet_address":"0xA1B2c3D4e5F60718293A4b5C6d7E8f9012345678"}`,
+		"apex-estate-counsel")
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "vault_already_deployed") {
+		t.Fatalf("vance challenge = %d %s, want 409 vault_already_deployed", rec.Code, rec.Body.String())
+	}
+	rec = doReq(http.MethodPost, "/api/v1/trust-cases/"+apexVanceID+"/vaults/deploy",
+		`{"chain_id":84532,"vault_address":"0x71C7656EC7ab88b098defB751B7401B5f6d8976F","safe_version":"1.4.1","deployment_tx_hash":"0x1111111111111111111111111111111111111111111111111111111111111111","threshold":2}`,
+		"apex-estate-counsel")
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "vault_already_deployed") {
+		t.Fatalf("vance redeploy = %d %s, want 409 vault_already_deployed", rec.Code, rec.Body.String())
+	}
+
+	// 5. Triggered case (Vance) freezes invites, asset deletion, challenge, and deploy.
+	rec = doReq(http.MethodPatch, "/api/v1/trust-cases/"+apexVanceID+"/status", `{"status":"triggered"}`, "apex-estate-counsel")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("vance -> triggered = %d %s", rec.Code, rec.Body.String())
+	}
+	rec = doReq(http.MethodPost, "/api/v1/trust-cases/"+apexVanceID+"/invitations", `{"email":"x@example.com","role":"advisor"}`, "apex-estate-counsel")
+	if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), "case_locked") {
+		t.Fatalf("triggered invite = %d %s, want 422 case_locked", rec.Code, rec.Body.String())
+	}
+	rec = doReq(http.MethodPost, "/api/v1/trust-cases/"+apexVanceID+"/signers/challenge",
+		`{"signer_role":"grantor_primary","signer_type":"hardware_wallet","wallet_address":"0xA1B2c3D4e5F60718293A4b5C6d7E8f9012345678"}`,
+		"apex-estate-counsel")
+	if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), "case_locked") {
+		t.Fatalf("triggered challenge = %d %s, want 422 case_locked", rec.Code, rec.Body.String())
+	}
+
+	// 6. Archived case freezes invites, asset add, and encrypted hint updates.
+	rec = doReq(http.MethodPatch, "/api/v1/trust-cases/"+apexVanceID+"/status", `{"status":"archived"}`, "apex-estate-counsel")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("vance -> archived = %d %s", rec.Code, rec.Body.String())
+	}
+	rec = doReq(http.MethodPost, "/api/v1/trust-cases/"+apexVanceID+"/assets", `{"asset_category":"exchange_account","institution_or_label":"Kraken"}`, "apex-estate-counsel")
+	if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), "case_locked") {
+		t.Fatalf("archived asset add = %d %s, want 422 case_locked", rec.Code, rec.Body.String())
+	}
+	rec = doReq(http.MethodPut, "/api/v1/trust-cases/"+apexVanceID+"/signers/"+apexVanceSignerID+"/encrypted-hint",
+		`{"encrypted_location_hint":`+validEnvelopeJSON+`}`, "apex-estate-counsel")
+	if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), "case_locked") {
+		t.Fatalf("archived hint update = %d %s, want 422 case_locked", rec.Code, rec.Body.String())
+	}
+}
+
 func TestFailClosedWithoutSandboxMode(t *testing.T) {
 	r := NewRouter(Config{
 		Store:       store.NewMemorySandboxStore(),

@@ -369,16 +369,30 @@ func (s *PostgresStore) UpdateTrustCaseStatus(ctx context.Context, firmID, caseI
 	if !domain.ValidateStatusTransition(current, nextStatus) {
 		return domain.TrustCase{}, ErrInvalidTransition
 	}
-	if nextStatus == domain.CaseStatusActive {
-		var hasVerified bool
+	var hasVerified bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS(SELECT 1 FROM vaults WHERE firm_id = $1 AND trust_case_id = $2 AND is_verified = true)
+	`, firmID, caseID).Scan(&hasVerified); err != nil {
+		return domain.TrustCase{}, err
+	}
+	if nextStatus == domain.CaseStatusVaultPending {
+		var signerCount int
 		if err := tx.QueryRow(ctx, `
-			SELECT EXISTS(SELECT 1 FROM vaults WHERE firm_id = $1 AND trust_case_id = $2 AND is_verified = true)
-		`, firmID, caseID).Scan(&hasVerified); err != nil {
+			SELECT COUNT(*) FROM vault_signers vs
+			JOIN vaults v ON v.id = vs.vault_id AND v.firm_id = $1
+			WHERE vs.firm_id = $1 AND v.trust_case_id = $2
+		`, firmID, caseID).Scan(&signerCount); err != nil {
 			return domain.TrustCase{}, err
 		}
-		if !hasVerified {
-			return domain.TrustCase{}, ErrVaultNotVerified
+		if signerCount == 0 {
+			return domain.TrustCase{}, ErrSignersRequired
 		}
+	}
+	if current == domain.CaseStatusVaultPending && nextStatus == domain.CaseStatusOnboarding && hasVerified {
+		return domain.TrustCase{}, ErrVaultAlreadyDeployed
+	}
+	if (nextStatus == domain.CaseStatusActive || nextStatus == domain.CaseStatusCheckInDue || nextStatus == domain.CaseStatusTriggered) && !hasVerified {
+		return domain.TrustCase{}, ErrVaultNotVerified
 	}
 
 	var tc domain.TrustCase
@@ -428,6 +442,9 @@ func (s *PostgresStore) CreateInvitation(ctx context.Context, firmID, caseID, ac
 			return domain.CaseInvitation{}, "", ErrNotFound
 		}
 		return domain.CaseInvitation{}, "", err
+	}
+	if status == domain.CaseStatusArchived || status == domain.CaseStatusTriggered {
+		return domain.CaseInvitation{}, "", ErrCaseLocked
 	}
 
 	expiresAt := time.Now().UTC().Add(7 * 24 * time.Hour)
@@ -558,12 +575,15 @@ func (s *PostgresStore) AddAssetInventory(ctx context.Context, firmID, caseID, a
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var exists bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM trust_cases WHERE firm_id = $1 AND id = $2)`, firmID, caseID).Scan(&exists); err != nil {
+	var status string
+	if err := tx.QueryRow(ctx, `SELECT status FROM trust_cases WHERE firm_id = $1 AND id = $2 FOR UPDATE`, firmID, caseID).Scan(&status); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.AssetInventoryItem{}, ErrNotFound
+		}
 		return domain.AssetInventoryItem{}, err
 	}
-	if !exists {
-		return domain.AssetInventoryItem{}, ErrNotFound
+	if status == domain.CaseStatusArchived {
+		return domain.AssetInventoryItem{}, ErrCaseLocked
 	}
 
 	var notesBytes []byte
@@ -627,6 +647,17 @@ func (s *PostgresStore) DeleteAssetInventory(ctx context.Context, firmID, caseID
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	var status string
+	if err := tx.QueryRow(ctx, `SELECT status FROM trust_cases WHERE firm_id = $1 AND id = $2 FOR UPDATE`, firmID, caseID).Scan(&status); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	}
+	if status == domain.CaseStatusArchived || status == domain.CaseStatusTriggered {
+		return ErrCaseLocked
+	}
+
 	tag, err := tx.Exec(ctx, `
 		DELETE FROM asset_inventory WHERE firm_id = $1 AND trust_case_id = $2 AND id = $3
 	`, firmID, caseID, assetID)
@@ -662,6 +693,17 @@ func (s *PostgresStore) UpdateSignerEncryptedHint(ctx context.Context, firmID, c
 		return domain.VaultSigner{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	var status string
+	if err := tx.QueryRow(ctx, `SELECT status FROM trust_cases WHERE firm_id = $1 AND id = $2 FOR UPDATE`, firmID, caseID).Scan(&status); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.VaultSigner{}, ErrNotFound
+		}
+		return domain.VaultSigner{}, err
+	}
+	if status == domain.CaseStatusArchived {
+		return domain.VaultSigner{}, ErrCaseLocked
+	}
 
 	var sg domain.VaultSigner
 	var retEnv []byte
@@ -731,16 +773,20 @@ func (s *PostgresStore) IssueSignerChallenge(ctx context.Context, firmID, caseID
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var exists bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM trust_cases WHERE firm_id = $1 AND id = $2)`, firmID, caseID).Scan(&exists); err != nil {
+	var status string
+	if err := tx.QueryRow(ctx, `SELECT status FROM trust_cases WHERE firm_id = $1 AND id = $2 FOR UPDATE`, firmID, caseID).Scan(&status); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.SignerChallengeResponse{}, ErrNotFound
+		}
 		return domain.SignerChallengeResponse{}, err
 	}
-	if !exists {
-		return domain.SignerChallengeResponse{}, ErrNotFound
+	if status == domain.CaseStatusArchived || status == domain.CaseStatusTriggered {
+		return domain.SignerChallengeResponse{}, ErrCaseLocked
 	}
 
 	var vaultID uuid.UUID
-	err = tx.QueryRow(ctx, `SELECT id FROM vaults WHERE firm_id = $1 AND trust_case_id = $2 ORDER BY created_at ASC LIMIT 1`, firmID, caseID).Scan(&vaultID)
+	var vaultVerified bool
+	err = tx.QueryRow(ctx, `SELECT id, is_verified FROM vaults WHERE firm_id = $1 AND trust_case_id = $2 ORDER BY created_at ASC LIMIT 1`, firmID, caseID).Scan(&vaultID, &vaultVerified)
 	if errors.Is(err, pgx.ErrNoRows) {
 		pendingAddr := "pending-safe-" + caseID.String()[:8]
 		if err := tx.QueryRow(ctx, `
@@ -752,6 +798,21 @@ func (s *PostgresStore) IssueSignerChallenge(ctx context.Context, firmID, caseID
 		}
 	} else if err != nil {
 		return domain.SignerChallengeResponse{}, err
+	} else if vaultVerified {
+		return domain.SignerChallengeResponse{}, ErrVaultAlreadyDeployed
+	}
+
+	var dupExists bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM vault_signers
+			WHERE firm_id = $1 AND vault_id = $2 AND lower(wallet_address) = lower($3) AND signer_role <> $4
+		)
+	`, firmID, vaultID, checksumAddr, input.SignerRole).Scan(&dupExists); err != nil {
+		return domain.SignerChallengeResponse{}, err
+	}
+	if dupExists {
+		return domain.SignerChallengeResponse{}, ErrDuplicateSignerAddress
 	}
 
 	nonce, err := GenerateChallengeNonce()
@@ -826,20 +887,29 @@ func (s *PostgresStore) VerifySignerSignature(ctx context.Context, firmID, caseI
 	var signer domain.VaultSigner
 	var nonce *string
 	var expiresAt *time.Time
+	var caseStatus string
+	var vaultVerified bool
 	err = tx.QueryRow(ctx, `
-		SELECT vs.id, vs.firm_id, vs.vault_id, vs.signer_role, vs.wallet_address, vs.verification_nonce, vs.verification_expires_at
+		SELECT vs.id, vs.firm_id, vs.vault_id, vs.signer_role, vs.wallet_address, vs.verification_nonce, vs.verification_expires_at, tc.status, v.is_verified
 		FROM vault_signers vs
 		JOIN vaults v ON v.id = vs.vault_id AND v.firm_id = $1
+		JOIN trust_cases tc ON tc.id = v.trust_case_id AND tc.firm_id = $1
 		WHERE vs.firm_id = $1 AND v.trust_case_id = $2 AND vs.id = $3
 		FOR UPDATE OF vs
 	`, firmID, caseID, signerID).Scan(
-		&signer.ID, &signer.FirmID, &signer.VaultID, &signer.SignerRole, &signer.WalletAddress, &nonce, &expiresAt,
+		&signer.ID, &signer.FirmID, &signer.VaultID, &signer.SignerRole, &signer.WalletAddress, &nonce, &expiresAt, &caseStatus, &vaultVerified,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return domain.VaultSigner{}, ErrNotFound
 	}
 	if err != nil {
 		return domain.VaultSigner{}, err
+	}
+	if caseStatus == domain.CaseStatusArchived || caseStatus == domain.CaseStatusTriggered {
+		return domain.VaultSigner{}, ErrCaseLocked
+	}
+	if vaultVerified {
+		return domain.VaultSigner{}, ErrVaultAlreadyDeployed
 	}
 	if nonce == nil || *nonce == "" || expiresAt == nil {
 		return domain.VaultSigner{}, ErrChallengeMissing
@@ -912,6 +982,27 @@ func (s *PostgresStore) FinalizeVaultDeployment(ctx context.Context, firmID, cas
 		return domain.Vault{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	var caseStatus string
+	if err := tx.QueryRow(ctx, `SELECT status FROM trust_cases WHERE firm_id = $1 AND id = $2 FOR UPDATE`, firmID, caseID).Scan(&caseStatus); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.Vault{}, ErrNotFound
+		}
+		return domain.Vault{}, err
+	}
+	if caseStatus == domain.CaseStatusArchived || caseStatus == domain.CaseStatusTriggered {
+		return domain.Vault{}, ErrCaseLocked
+	}
+	var vaultVerified bool
+	if err := tx.QueryRow(ctx, `SELECT is_verified FROM vaults WHERE firm_id = $1 AND trust_case_id = $2 ORDER BY created_at ASC LIMIT 1 FOR UPDATE`, firmID, caseID).Scan(&vaultVerified); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.Vault{}, ErrUnverifiedSigners
+		}
+		return domain.Vault{}, err
+	}
+	if vaultVerified {
+		return domain.Vault{}, ErrVaultAlreadyDeployed
+	}
 
 	var verifiedCount int
 	if err := tx.QueryRow(ctx, `

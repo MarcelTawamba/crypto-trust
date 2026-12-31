@@ -78,6 +78,7 @@ export default function App() {
   const exitInvite = (accepted?: AcceptInvitationResponse) => {
     window.history.pushState({}, '', '/');
     setInviteToken(null);
+    setSelectedDetail(null);
     if (accepted) {
       setFirmSlug(accepted.firm_slug);
       setRole(accepted.role);
@@ -266,6 +267,8 @@ export default function App() {
             <option value="attorney">Role: Attorney</option>
             <option value="firm_admin">Role: Firm Admin</option>
             <option value="client">Role: Client (read-only cases)</option>
+            <option value="successor">Role: Successor Trustee</option>
+            <option value="advisor">Role: Backup Advisor</option>
           </select>
           <div className="text-[11px] text-slate-500 dark:text-slate-400">
             Mode:{' '}
@@ -535,7 +538,7 @@ export default function App() {
                           <td className="px-4 py-3 font-mono font-medium text-slate-900 dark:text-slate-100">
                             {l.action}
                           </td>
-                          <td className="px-4 py-3 font-mono text-slate-600 dark:text-slate-300">
+                          <td className="px-4 py-3 font-mono text-slate-600 dark:text-slate-300 break-all max-w-md">
                             {JSON.stringify(l.metadata)}
                           </td>
                         </tr>

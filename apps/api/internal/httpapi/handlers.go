@@ -556,6 +556,14 @@ func (h *Handlers) handleStoreErr(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusUnprocessableEntity, "unverified_signers", err.Error())
 	case errors.Is(err, store.ErrVaultNotVerified):
 		writeError(w, http.StatusUnprocessableEntity, "vault_not_verified", err.Error())
+	case errors.Is(err, store.ErrCaseLocked):
+		writeError(w, http.StatusUnprocessableEntity, "case_locked", err.Error())
+	case errors.Is(err, store.ErrSignersRequired):
+		writeError(w, http.StatusUnprocessableEntity, "signers_required", err.Error())
+	case errors.Is(err, store.ErrVaultAlreadyDeployed):
+		writeError(w, http.StatusConflict, "vault_already_deployed", err.Error())
+	case errors.Is(err, store.ErrDuplicateSignerAddress):
+		writeError(w, http.StatusConflict, "duplicate_signer_address", err.Error())
 	case errors.Is(err, store.ErrInvalidAddress):
 		writeError(w, http.StatusUnprocessableEntity, "invalid_address", err.Error())
 	default:

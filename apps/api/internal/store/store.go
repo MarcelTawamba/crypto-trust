@@ -20,9 +20,13 @@ var (
 	ErrChallengeMissing  = errors.New("no active verification challenge for signer")
 	ErrChallengeExpired  = errors.New("verification challenge has expired")
 	ErrSignatureMismatch = errors.New("signature verification failed for wallet address")
-	ErrUnverifiedSigners = errors.New("all required signers must be EIP-191 verified before vault deployment")
-	ErrVaultNotVerified  = errors.New("cannot activate trust case before a verified multi-sig vault is deployed")
-	ErrInvalidAddress    = errors.New("invalid Ethereum address")
+	ErrUnverifiedSigners      = errors.New("all required signers must be EIP-191 verified before vault deployment")
+	ErrVaultNotVerified       = errors.New("cannot activate trust case before a verified multi-sig vault is deployed")
+	ErrCaseLocked             = errors.New("trust case is archived or triggered and cannot be modified")
+	ErrVaultAlreadyDeployed   = errors.New("vault is already deployed and verified; signers cannot be modified")
+	ErrSignersRequired        = errors.New("at least one signer must be registered before moving to vault_pending")
+	ErrDuplicateSignerAddress = errors.New("wallet address is already assigned to another signer role in this vault")
+	ErrInvalidAddress         = errors.New("invalid Ethereum address")
 )
 
 // GenerateInviteToken creates a 256-bit cryptographically random URL-safe token

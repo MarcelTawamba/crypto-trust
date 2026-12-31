@@ -244,7 +244,7 @@ export function GuardrailLab({ ctx }: { ctx: SandboxContext }) {
                     </>
                   )}
                 </div>
-                <pre className="mt-3 overflow-x-auto rounded-lg bg-slate-950 p-3 font-mono text-xs text-slate-100">
+                <pre className="mt-3 overflow-x-auto whitespace-pre-wrap break-all rounded-lg bg-slate-950 p-3 font-mono text-xs text-slate-100">
                   {JSON.stringify(result.body, null, 2)}
                 </pre>
               </div>
@@ -367,7 +367,7 @@ export function GuardrailLab({ ctx }: { ctx: SandboxContext }) {
               What the Go Server Actually Stores (JSONB)
             </div>
             {envelope ? (
-              <pre className="mt-2 overflow-x-auto rounded-xl bg-slate-950 p-4 font-mono text-[11px] leading-relaxed text-emerald-300 border border-slate-800">
+              <pre className="mt-2 overflow-x-auto whitespace-pre-wrap break-all rounded-xl bg-slate-950 p-4 font-mono text-[11px] leading-relaxed text-emerald-300 border border-slate-800">
                 {JSON.stringify(envelope, null, 2)}
               </pre>
             ) : (

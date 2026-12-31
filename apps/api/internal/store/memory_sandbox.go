@@ -359,7 +359,7 @@ func (s *MemorySandboxStore) seed() {
 		KeyTopology:     domain.TopologyCollaborativeAdvisor,
 		Status:          domain.CaseStatusOnboarding,
 		SignerCount:     3,
-		VerifiedSigners: 1,
+		VerifiedSigners: 0,
 		ClientEmail:     ptr("mei.chen@example.com"),
 		CreatedAt:       now.AddDate(0, 0, -12),
 		UpdatedAt:       now.AddDate(0, 0, -1),
@@ -380,6 +380,9 @@ func (s *MemorySandboxStore) seed() {
 
 	// Case 4: Separate Tenant — Harbor Trust & Fiduciary (Wyoming)
 	mercerCaseID := uuid.MustParse("cccc2222-2222-4222-8222-000000000001")
+	mercerVaultID := uuid.MustParse("dddd2222-2222-4222-8222-000000000001")
+	mercerAddr := "0x99F14A22b18d7E031A9d6B5C4E3F2a1B0c9D8E7F"
+	mercerNextCheckIn := now.AddDate(0, 6, 4)
 	s.cases[mercerCaseID] = domain.TrustCase{
 		ID:              mercerCaseID,
 		FirmID:          harborID,
@@ -389,12 +392,106 @@ func (s *MemorySandboxStore) seed() {
 		Status:          domain.CaseStatusActive,
 		SignerCount:     3,
 		VerifiedSigners: 3,
-		VaultAddress:    ptr("0x99F14A22b18d7E031A9d6B5C4E3F2a1B0c9D8E7F"),
+		VaultAddress:    ptr(mercerAddr),
 		ChainID:         ptr(8453),
 		ClientEmail:     ptr("arthur.mercer@example.com"),
-		NextCheckInAt:   ptr(now.AddDate(0, 6, 4)),
+		NextCheckInAt:   ptr(mercerNextCheckIn),
 		CreatedAt:       now.AddDate(0, -1, -20),
 		UpdatedAt:       now.AddDate(0, 0, -2),
+	}
+	s.vaults[mercerCaseID] = []domain.Vault{
+		{
+			ID:               mercerVaultID,
+			FirmID:           harborID,
+			TrustCaseID:      mercerCaseID,
+			ChainFamily:      "evm",
+			ChainID:          ptr(8453),
+			VaultAddress:     mercerAddr,
+			SafeVersion:      ptr("1.4.1"),
+			DeploymentTxHash: ptr("0x7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b"),
+			Threshold:        2,
+			SignerCount:      3,
+			IsVerified:       true,
+			CreatedAt:        now.AddDate(0, -1, -18),
+			UpdatedAt:        now.AddDate(0, -1, -18),
+		},
+	}
+	s.signers[mercerCaseID] = []domain.VaultSigner{
+		{
+			ID:            uuid.MustParse("eeee3333-3333-4333-8333-000000000001"),
+			FirmID:        harborID,
+			VaultID:       mercerVaultID,
+			SignerRole:    "grantor_primary",
+			SignerType:    "hardware_wallet",
+			WalletAddress: "0x4444444444444444444444444444444444444444",
+			HardwareLabel: ptr("Ledger Flex — Primary"),
+			EncryptedLocationHint: &domain.EncryptedEnvelope{
+				Version:    1,
+				Alg:        "AES-256-GCM",
+				KDF:        "PBKDF2-SHA256",
+				Iterations: 600000,
+				Salt:       "b2C3d4E5f6G7h8I9j0K1lA==",
+				IV:         "eU6xZ2aI4kG7nO9q",
+				Ciphertext: "U2VydmVyLWJsaW5kIEFFUy0yNTYtR0NNIGNpcGhlcnRleHQgKEhhcmJvciBLZXkgMSk=",
+			},
+			VerificationSignature: ptr("0xaa11...bb22"),
+			VerifiedAt:            ptr(now.AddDate(0, -1, -18)),
+			CreatedAt:             now.AddDate(0, -1, -19),
+		},
+		{
+			ID:            uuid.MustParse("eeee3333-3333-4333-8333-000000000002"),
+			FirmID:        harborID,
+			VaultID:       mercerVaultID,
+			SignerRole:    "grantor_backup",
+			SignerType:    "hardware_wallet",
+			WalletAddress: "0x5555555555555555555555555555555555555555",
+			HardwareLabel: ptr("Trezor Safe 5 — Wyoming Vault"),
+			EncryptedLocationHint: &domain.EncryptedEnvelope{
+				Version:    1,
+				Alg:        "AES-256-GCM",
+				KDF:        "PBKDF2-SHA256",
+				Iterations: 600000,
+				Salt:       "c3D4e5F6g7H8i9J0k1L2mA==",
+				IV:         "fV7yA3bJ5lH8oP0r",
+				Ciphertext: "U2VydmVyLWJsaW5kIEFFUy0yNTYtR0NNIGNpcGhlcnRleHQgKEhhcmJvciBLZXkgMik=",
+			},
+			VerificationSignature: ptr("0xcc33...dd44"),
+			VerifiedAt:            ptr(now.AddDate(0, -1, -18)),
+			CreatedAt:             now.AddDate(0, -1, -19),
+		},
+		{
+			ID:            uuid.MustParse("eeee3333-3333-4333-8333-000000000003"),
+			FirmID:        harborID,
+			VaultID:       mercerVaultID,
+			SignerRole:    "successor_trustee",
+			SignerType:    "hardware_wallet",
+			WalletAddress: "0x6666666666666666666666666666666666666666",
+			HardwareLabel: ptr("Ledger Stax — Successor"),
+			EncryptedLocationHint: &domain.EncryptedEnvelope{
+				Version:    1,
+				Alg:        "AES-256-GCM",
+				KDF:        "PBKDF2-SHA256",
+				Iterations: 600000,
+				Salt:       "d4E5f6G7h8I9j0K1l2M3nA==",
+				IV:         "gW8zB4cK6mI9pQ1s",
+				Ciphertext: "U2VydmVyLWJsaW5kIEFFUy0yNTYtR0NNIGNpcGhlcnRleHQgKEhhcmJvciBLZXkgMyk=",
+			},
+			VerificationSignature: ptr("0xee55...ff66"),
+			VerifiedAt:            ptr(now.AddDate(0, -1, -18)),
+			CreatedAt:             now.AddDate(0, -1, -19),
+		},
+	}
+	s.documents[mercerCaseID] = []domain.Document{
+		{
+			ID:          uuid.New(),
+			FirmID:      harborID,
+			TrustCaseID: mercerCaseID,
+			DocType:     "digital_asset_schedule",
+			StoragePath: "sandbox/harbor/mercer/exhibit-a-v1.pdf",
+			SHA256Hash:  "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae",
+			Version:     1,
+			GeneratedAt: now.AddDate(0, -1, -17),
+		},
 	}
 
 	s.auditLogs = []domain.AuditLog{
@@ -598,17 +695,21 @@ func (s *MemorySandboxStore) UpdateTrustCaseStatus(_ context.Context, firmID, ca
 	if !domain.ValidateStatusTransition(tc.Status, nextStatus) {
 		return domain.TrustCase{}, ErrInvalidTransition
 	}
-	if nextStatus == domain.CaseStatusActive {
-		hasVerified := false
-		for _, v := range s.vaults[caseID] {
-			if v.IsVerified {
-				hasVerified = true
-				break
-			}
+	hasVerified := false
+	for _, v := range s.vaults[caseID] {
+		if v.IsVerified {
+			hasVerified = true
+			break
 		}
-		if !hasVerified {
-			return domain.TrustCase{}, ErrVaultNotVerified
-		}
+	}
+	if nextStatus == domain.CaseStatusVaultPending && len(s.signers[caseID]) == 0 {
+		return domain.TrustCase{}, ErrSignersRequired
+	}
+	if tc.Status == domain.CaseStatusVaultPending && nextStatus == domain.CaseStatusOnboarding && hasVerified {
+		return domain.TrustCase{}, ErrVaultAlreadyDeployed
+	}
+	if (nextStatus == domain.CaseStatusActive || nextStatus == domain.CaseStatusCheckInDue || nextStatus == domain.CaseStatusTriggered) && !hasVerified {
+		return domain.TrustCase{}, ErrVaultNotVerified
 	}
 
 	prev := tc.Status
@@ -636,6 +737,9 @@ func (s *MemorySandboxStore) CreateInvitation(_ context.Context, firmID, caseID,
 	tc, ok := s.cases[caseID]
 	if !ok || tc.FirmID != firmID {
 		return domain.CaseInvitation{}, "", ErrNotFound
+	}
+	if tc.Status == domain.CaseStatusArchived || tc.Status == domain.CaseStatusTriggered {
+		return domain.CaseInvitation{}, "", ErrCaseLocked
 	}
 
 	rawToken, tokenHash, err := GenerateInviteToken()
@@ -758,6 +862,9 @@ func (s *MemorySandboxStore) AddAssetInventory(_ context.Context, firmID, caseID
 	if !ok || tc.FirmID != firmID {
 		return domain.AssetInventoryItem{}, ErrNotFound
 	}
+	if tc.Status == domain.CaseStatusArchived {
+		return domain.AssetInventoryItem{}, ErrCaseLocked
+	}
 	if input.EncryptedNotes != nil {
 		if err := domain.ValidateEncryptedEnvelope(input.EncryptedNotes); err != nil {
 			return domain.AssetInventoryItem{}, err
@@ -813,6 +920,9 @@ func (s *MemorySandboxStore) DeleteAssetInventory(_ context.Context, firmID, cas
 	if !ok || tc.FirmID != firmID {
 		return ErrNotFound
 	}
+	if tc.Status == domain.CaseStatusArchived || tc.Status == domain.CaseStatusTriggered {
+		return ErrCaseLocked
+	}
 
 	items := s.assetInventory[caseID]
 	for idx, it := range items {
@@ -843,6 +953,9 @@ func (s *MemorySandboxStore) UpdateSignerEncryptedHint(_ context.Context, firmID
 	tc, ok := s.cases[caseID]
 	if !ok || tc.FirmID != firmID {
 		return domain.VaultSigner{}, ErrNotFound
+	}
+	if tc.Status == domain.CaseStatusArchived {
+		return domain.VaultSigner{}, ErrCaseLocked
 	}
 	if err := domain.ValidateEncryptedEnvelope(input.EncryptedLocationHint); err != nil {
 		return domain.VaultSigner{}, err
@@ -887,6 +1000,14 @@ func (s *MemorySandboxStore) IssueSignerChallenge(_ context.Context, firmID, cas
 	tc, ok := s.cases[caseID]
 	if !ok || tc.FirmID != firmID {
 		return domain.SignerChallengeResponse{}, ErrNotFound
+	}
+	if tc.Status == domain.CaseStatusArchived || tc.Status == domain.CaseStatusTriggered {
+		return domain.SignerChallengeResponse{}, ErrCaseLocked
+	}
+	for _, existingV := range s.vaults[caseID] {
+		if existingV.IsVerified {
+			return domain.SignerChallengeResponse{}, ErrVaultAlreadyDeployed
+		}
 	}
 	checksumAddr, err := ethverify.NormalizeAddress(input.WalletAddress)
 	if err != nil {
@@ -941,7 +1062,10 @@ func (s *MemorySandboxStore) IssueSignerChallenge(_ context.Context, firmID, cas
 	for idx, sg := range signers {
 		if sg.SignerRole == input.SignerRole {
 			foundIdx = idx
-			break
+			continue
+		}
+		if strings.EqualFold(sg.WalletAddress, checksumAddr) {
+			return domain.SignerChallengeResponse{}, ErrDuplicateSignerAddress
 		}
 	}
 
@@ -1003,6 +1127,14 @@ func (s *MemorySandboxStore) VerifySignerSignature(_ context.Context, firmID, ca
 	tc, ok := s.cases[caseID]
 	if !ok || tc.FirmID != firmID {
 		return domain.VaultSigner{}, ErrNotFound
+	}
+	if tc.Status == domain.CaseStatusArchived || tc.Status == domain.CaseStatusTriggered {
+		return domain.VaultSigner{}, ErrCaseLocked
+	}
+	for _, existingV := range s.vaults[caseID] {
+		if existingV.IsVerified {
+			return domain.VaultSigner{}, ErrVaultAlreadyDeployed
+		}
 	}
 
 	signers := s.signers[caseID]
@@ -1078,8 +1210,14 @@ func (s *MemorySandboxStore) FinalizeVaultDeployment(_ context.Context, firmID, 
 	if !ok || tc.FirmID != firmID {
 		return domain.Vault{}, ErrNotFound
 	}
+	if tc.Status == domain.CaseStatusArchived || tc.Status == domain.CaseStatusTriggered {
+		return domain.Vault{}, ErrCaseLocked
+	}
 	if len(s.vaults[caseID]) == 0 {
 		return domain.Vault{}, ErrUnverifiedSigners
+	}
+	if s.vaults[caseID][0].IsVerified {
+		return domain.Vault{}, ErrVaultAlreadyDeployed
 	}
 	checksumVault, err := ethverify.NormalizeAddress(input.VaultAddress)
 	if err != nil {

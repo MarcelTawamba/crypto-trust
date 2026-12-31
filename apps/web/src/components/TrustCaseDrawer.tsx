@@ -123,9 +123,19 @@ export function TrustCaseDrawer({
 
   if (!loading && !detail) return null;
 
+  const status = detail?.trust_case.status;
+  const isArchived = status === 'archived';
+  const isTriggered = status === 'triggered';
   const canManageCase = ctx.role === 'attorney' || ctx.role === 'firm_admin';
-  const canEditAssets = canManageCase || ctx.role === 'client';
-  const canEditHints = canEditAssets || ctx.role === 'successor';
+  const canManageInvites = canManageCase && !isArchived && !isTriggered;
+  const canAddAssets = (canManageCase || ctx.role === 'client') && !isArchived;
+  const canDeleteAssets = (canManageCase || ctx.role === 'client') && !isArchived && !isTriggered;
+  const canEditHints = (canManageCase || ctx.role === 'client' || ctx.role === 'successor') && !isArchived;
+  const canLaunchWizard =
+    (canManageCase || ctx.role === 'client' || ctx.role === 'successor') &&
+    !isArchived &&
+    !isTriggered &&
+    !verifiedVault;
 
   const handleStatusChange = async (nextStatus: CaseStatus) => {
     if (!detail) return;
@@ -252,9 +262,17 @@ export function TrustCaseDrawer({
   };
 
   const nextStatuses = detail
-    ? (ALLOWED_STATUS_TRANSITIONS[detail.trust_case.status] ?? []).filter(
-        (s) => s !== 'active' || !!verifiedVault,
-      )
+    ? (ALLOWED_STATUS_TRANSITIONS[detail.trust_case.status] ?? []).filter((s) => {
+        if (s === 'vault_pending' && detail.signers.length === 0) return false;
+        if (s === 'onboarding' && detail.trust_case.status === 'vault_pending' && !!verifiedVault)
+          return false;
+        if (
+          (s === 'active' || s === 'check_in_due' || s === 'triggered') &&
+          !verifiedVault
+        )
+          return false;
+        return true;
+      })
     : [];
 
   return (
@@ -288,8 +306,20 @@ export function TrustCaseDrawer({
                 <p className="mt-0.5 font-mono text-xs text-slate-500 dark:text-slate-400">
                   Case ID: {detail.trust_case.id}
                 </p>
+                {isArchived && (
+                  <div className="mt-3 inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-slate-100 px-3 py-1 text-xs font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                    <Lock className="h-3.5 w-3.5" />
+                    Archived — Read-Only Record
+                  </div>
+                )}
+                {isTriggered && (
+                  <div className="mt-3 inline-flex items-center gap-1.5 rounded-lg border border-rose-300 bg-rose-50 px-3 py-1 text-xs font-medium text-rose-800 dark:border-rose-800/70 dark:bg-rose-950/60 dark:text-rose-200">
+                    <ShieldAlert className="h-3.5 w-3.5" />
+                    Estate Recovery Triggered — Structural Changes Frozen
+                  </div>
+                )}
                 <div className="mt-3 flex flex-wrap items-center gap-2">
-                  {canEditHints && !verifiedVault && (
+                  {canLaunchWizard && (
                     <button
                       type="button"
                       onClick={() => setWizardOpen(true)}
@@ -313,7 +343,7 @@ export function TrustCaseDrawer({
                           onClick={() => void handleStatusChange(ns)}
                           className="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
                         >
-                          {ns.replace('_', ' ')}
+                          {ns.replace(/_/g, ' ')}
                         </button>
                       ))}
                     </div>
@@ -352,7 +382,7 @@ export function TrustCaseDrawer({
                   <Mail className="h-4 w-4 text-brand" />
                   Magic-Link Case Invitations
                 </div>
-                {canManageCase && (
+                {canManageInvites && (
                   <form
                     onSubmit={handleCreateInvite}
                     className="mb-3 flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950/60"
@@ -465,7 +495,7 @@ export function TrustCaseDrawer({
                     <ShieldCheck className="h-4 w-4 text-brand" />
                     Non-Custodial Multi-Sig Vault
                   </div>
-                  {canEditHints && !verifiedVault && (
+                  {canLaunchWizard && (
                     <button
                       type="button"
                       onClick={() => setWizardOpen(true)}
@@ -769,7 +799,7 @@ export function TrustCaseDrawer({
                     <Wallet className="h-4 w-4 text-brand" />
                     Exhibit A Asset Inventory (Non-Vault Holdings)
                   </div>
-                  {canEditAssets && (
+                  {canAddAssets && (
                     <button
                       type="button"
                       onClick={() => setShowAssetForm((v) => !v)}
@@ -888,7 +918,7 @@ export function TrustCaseDrawer({
                             <span className="font-mono text-xs text-slate-600 dark:text-slate-300">
                               {item.public_identifier ? shortenHex(item.public_identifier, 10, 6) : '—'}
                             </span>
-                            {canEditAssets && (
+                            {canDeleteAssets && (
                               <button
                                 type="button"
                                 onClick={() => void handleDeleteAsset(item.id)}
