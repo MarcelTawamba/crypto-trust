@@ -3,9 +3,16 @@
 @tailwind utilities;
 
 :root {
+  color-scheme: light;
   --firm-primary: #0f766e;
   --firm-primary-soft: color-mix(in srgb, var(--firm-primary) 10%, white);
   --firm-primary-border: color-mix(in srgb, var(--firm-primary) 26%, white);
+}
+
+html.dark {
+  color-scheme: dark;
+  --firm-primary-soft: color-mix(in srgb, var(--firm-primary) 22%, #0f172a);
+  --firm-primary-border: color-mix(in srgb, var(--firm-primary) 42%, #0f172a);
 }
 
 .bg-brand-soft {
@@ -18,4 +25,8 @@
 
 .text-brand {
   color: var(--firm-primary);
+}
+
+html.dark .text-brand {
+  color: color-mix(in srgb, var(--firm-primary) 65%, white);
 }
