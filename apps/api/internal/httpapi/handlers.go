@@ -554,6 +554,8 @@ func (h *Handlers) handleStoreErr(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusUnprocessableEntity, "signature_mismatch", err.Error())
 	case errors.Is(err, store.ErrUnverifiedSigners):
 		writeError(w, http.StatusUnprocessableEntity, "unverified_signers", err.Error())
+	case errors.Is(err, store.ErrVaultNotVerified):
+		writeError(w, http.StatusUnprocessableEntity, "vault_not_verified", err.Error())
 	case errors.Is(err, store.ErrInvalidAddress):
 		writeError(w, http.StatusUnprocessableEntity, "invalid_address", err.Error())
 	default:

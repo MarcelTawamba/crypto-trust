@@ -468,6 +468,41 @@ func TestPhase3EIP191FlowDeployAndBalance(t *testing.T) {
 	}
 }
 
+func TestCannotManuallyActivateCaseWithoutVerifiedVault(t *testing.T) {
+	r := newTestRouter()
+	okonkwoCaseID := "cccc1111-1111-4111-8111-000000000002" // vault_pending, is_verified=false
+	vanceCaseID := "cccc1111-1111-4111-8111-000000000001"   // active, is_verified=true
+
+	// Attempting manual activation on unverified vault MUST fail closed with 422.
+	req := httptest.NewRequest(http.MethodPatch, "/api/v1/trust-cases/"+okonkwoCaseID+"/status", bytes.NewBufferString(`{"status":"active"}`))
+	req.Header.Set("X-Sandbox-Firm", "apex-estate-counsel")
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("unverified activate status = %d, want 422 (%s)", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "vault_not_verified") {
+		t.Fatalf("expected vault_not_verified error, got %s", rec.Body.String())
+	}
+
+	// Vance (verified vault) can cycle active -> check_in_due -> active.
+	r1 := httptest.NewRequest(http.MethodPatch, "/api/v1/trust-cases/"+vanceCaseID+"/status", bytes.NewBufferString(`{"status":"check_in_due"}`))
+	r1.Header.Set("X-Sandbox-Firm", "apex-estate-counsel")
+	rec1 := httptest.NewRecorder()
+	r.ServeHTTP(rec1, r1)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("active->check_in_due = %d, want 200", rec1.Code)
+	}
+
+	r2 := httptest.NewRequest(http.MethodPatch, "/api/v1/trust-cases/"+vanceCaseID+"/status", bytes.NewBufferString(`{"status":"active"}`))
+	r2.Header.Set("X-Sandbox-Firm", "apex-estate-counsel")
+	rec2 := httptest.NewRecorder()
+	r.ServeHTTP(rec2, r2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("check_in_due->active on verified vault = %d, want 200 (%s)", rec2.Code, rec2.Body.String())
+	}
+}
+
 func TestFailClosedWithoutSandboxMode(t *testing.T) {
 	r := NewRouter(Config{
 		Store:       store.NewMemorySandboxStore(),

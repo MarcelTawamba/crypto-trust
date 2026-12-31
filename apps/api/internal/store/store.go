@@ -21,6 +21,7 @@ var (
 	ErrChallengeExpired  = errors.New("verification challenge has expired")
 	ErrSignatureMismatch = errors.New("signature verification failed for wallet address")
 	ErrUnverifiedSigners = errors.New("all required signers must be EIP-191 verified before vault deployment")
+	ErrVaultNotVerified  = errors.New("cannot activate trust case before a verified multi-sig vault is deployed")
 	ErrInvalidAddress    = errors.New("invalid Ethereum address")
 )
 

@@ -369,6 +369,17 @@ func (s *PostgresStore) UpdateTrustCaseStatus(ctx context.Context, firmID, caseI
 	if !domain.ValidateStatusTransition(current, nextStatus) {
 		return domain.TrustCase{}, ErrInvalidTransition
 	}
+	if nextStatus == domain.CaseStatusActive {
+		var hasVerified bool
+		if err := tx.QueryRow(ctx, `
+			SELECT EXISTS(SELECT 1 FROM vaults WHERE firm_id = $1 AND trust_case_id = $2 AND is_verified = true)
+		`, firmID, caseID).Scan(&hasVerified); err != nil {
+			return domain.TrustCase{}, err
+		}
+		if !hasVerified {
+			return domain.TrustCase{}, ErrVaultNotVerified
+		}
+	}
 
 	var tc domain.TrustCase
 	if err := tx.QueryRow(ctx, `

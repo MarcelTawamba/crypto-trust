@@ -598,6 +598,18 @@ func (s *MemorySandboxStore) UpdateTrustCaseStatus(_ context.Context, firmID, ca
 	if !domain.ValidateStatusTransition(tc.Status, nextStatus) {
 		return domain.TrustCase{}, ErrInvalidTransition
 	}
+	if nextStatus == domain.CaseStatusActive {
+		hasVerified := false
+		for _, v := range s.vaults[caseID] {
+			if v.IsVerified {
+				hasVerified = true
+				break
+			}
+		}
+		if !hasVerified {
+			return domain.TrustCase{}, ErrVaultNotVerified
+		}
+	}
 
 	prev := tc.Status
 	now := time.Now().UTC()
