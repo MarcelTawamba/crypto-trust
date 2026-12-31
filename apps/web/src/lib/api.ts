@@ -7,6 +7,8 @@ import type {
   CreateInvitationResponse,
   CreateTrustCaseInput,
   DeployVaultInput,
+  DocType,
+  DocumentRecord,
   EncryptedEnvelope,
   Firm,
   HealthResponse,
@@ -20,6 +22,7 @@ import type {
   Vault,
   VaultBalanceResponse,
   VaultSigner,
+  VerifyDocumentResponse,
 } from '../types/domain';
 
 export interface SandboxContext {
@@ -195,6 +198,59 @@ export const api = {
       `/api/v1/trust-cases/${encodeURIComponent(caseId)}/vaults/${encodeURIComponent(vaultId)}/balance`,
       ctx,
     );
+  },
+  generateDocument(
+    ctx: SandboxContext,
+    caseId: string,
+    docType: DocType,
+  ): Promise<DocumentRecord> {
+    return request<DocumentRecord>(
+      `/api/v1/trust-cases/${encodeURIComponent(caseId)}/documents/generate`,
+      ctx,
+      { method: 'POST', body: JSON.stringify({ doc_type: docType }) },
+    );
+  },
+  verifyDocument(
+    ctx: SandboxContext,
+    caseId: string,
+    docId: string,
+  ): Promise<VerifyDocumentResponse> {
+    return request<VerifyDocumentResponse>(
+      `/api/v1/trust-cases/${encodeURIComponent(caseId)}/documents/${encodeURIComponent(docId)}/verify`,
+      ctx,
+    );
+  },
+  async downloadDocument(
+    ctx: SandboxContext,
+    caseId: string,
+    docId: string,
+    fallbackFilename: string,
+  ): Promise<void> {
+    const res = await fetch(
+      `/api/v1/trust-cases/${encodeURIComponent(caseId)}/documents/${encodeURIComponent(docId)}/download`,
+      {
+        headers: {
+          'X-Sandbox-Firm': ctx.firmSlug,
+          'X-Sandbox-Role': ctx.role,
+        },
+      },
+    );
+    if (!res.ok) {
+      throw new ApiError(res.status, 'download_failed', `Download failed (HTTP ${res.status})`);
+    }
+    const blob = await res.blob();
+    const disposition = res.headers.get('Content-Disposition') ?? '';
+    const match = disposition.match(/filename="([^"]+)"/);
+    const filename = match ? match[1] : fallbackFilename;
+
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
   },
   async listAuditLogs(ctx: SandboxContext, limit = 50): Promise<AuditLog[]> {
     const res = await request<{ audit_logs: AuditLog[] }>(

@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"io"
@@ -627,6 +628,105 @@ func TestStateMachineLockoutsAndConservation(t *testing.T) {
 		`{"encrypted_location_hint":`+validEnvelopeJSON+`}`, "apex-estate-counsel")
 	if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), "case_locked") {
 		t.Fatalf("archived hint update = %d %s, want 422 case_locked", rec.Code, rec.Body.String())
+	}
+}
+
+func TestPhase4DocumentGenerationDownloadAndVerify(t *testing.T) {
+	r := newTestRouter()
+	okonkwoCaseID := "cccc1111-1111-4111-8111-000000000002"
+	vanceCaseID := "cccc1111-1111-4111-8111-000000000001"
+
+	// 1. Client role cannot generate legal exhibits (403).
+	cReq := httptest.NewRequest(http.MethodPost, "/api/v1/trust-cases/"+vanceCaseID+"/documents/generate", bytes.NewBufferString(`{"doc_type":"digital_asset_schedule"}`))
+	cReq.Header.Set("X-Sandbox-Firm", "apex-estate-counsel")
+	cReq.Header.Set("X-Sandbox-Role", "client")
+	cRec := httptest.NewRecorder()
+	r.ServeHTTP(cRec, cReq)
+	if cRec.Code != http.StatusForbidden {
+		t.Fatalf("client generate = %d, want 403", cRec.Code)
+	}
+
+	// 2. Generate v1 and v2 on Okonkwo (provisional draft).
+	var docV2 struct {
+		ID         string `json:"id"`
+		Version    int    `json:"version"`
+		SHA256Hash string `json:"sha256_hash"`
+	}
+	for wantVer := 1; wantVer <= 2; wantVer++ {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/trust-cases/"+okonkwoCaseID+"/documents/generate", bytes.NewBufferString(`{"doc_type":"digital_asset_schedule"}`))
+		req.Header.Set("X-Sandbox-Firm", "apex-estate-counsel")
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("generate v%d = %d %s", wantVer, rec.Code, rec.Body.String())
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &docV2); err != nil {
+			t.Fatalf("decode doc: %v", err)
+		}
+		if docV2.Version != wantVer {
+			t.Fatalf("version = %d, want %d", docV2.Version, wantVer)
+		}
+	}
+
+	// 3. Download v2 PDF and assert exact SHA-256 + %PDF- header + X-Document-SHA256.
+	dlReq := httptest.NewRequest(http.MethodGet, "/api/v1/trust-cases/"+okonkwoCaseID+"/documents/"+docV2.ID+"/download", nil)
+	dlReq.Header.Set("X-Sandbox-Firm", "apex-estate-counsel")
+	dlRec := httptest.NewRecorder()
+	r.ServeHTTP(dlRec, dlReq)
+	if dlRec.Code != http.StatusOK {
+		t.Fatalf("download = %d %s", dlRec.Code, dlRec.Body.String())
+	}
+	if ct := dlRec.Header().Get("Content-Type"); ct != "application/pdf" {
+		t.Fatalf("Content-Type = %q, want application/pdf", ct)
+	}
+	if !bytes.HasPrefix(dlRec.Body.Bytes(), []byte("%PDF-")) {
+		t.Fatal("downloaded body is not a PDF")
+	}
+	sum := sha256.Sum256(dlRec.Body.Bytes())
+	actualHash := hex.EncodeToString(sum[:])
+	if actualHash != docV2.SHA256Hash || dlRec.Header().Get("X-Document-SHA256") != docV2.SHA256Hash {
+		t.Fatalf("sha256 mismatch: actual=%s header=%s doc=%s", actualHash, dlRec.Header().Get("X-Document-SHA256"), docV2.SHA256Hash)
+	}
+
+	// 4. Verify endpoint confirms integrity.
+	verReq := httptest.NewRequest(http.MethodGet, "/api/v1/trust-cases/"+okonkwoCaseID+"/documents/"+docV2.ID+"/verify", nil)
+	verReq.Header.Set("X-Sandbox-Firm", "apex-estate-counsel")
+	verRec := httptest.NewRecorder()
+	r.ServeHTTP(verRec, verReq)
+	if verRec.Code != http.StatusOK {
+		t.Fatalf("verify = %d %s", verRec.Code, verRec.Body.String())
+	}
+	var verResp struct {
+		Verified bool `json:"verified"`
+	}
+	_ = json.Unmarshal(verRec.Body.Bytes(), &verResp)
+	if !verResp.Verified {
+		t.Fatal("expected verified=true")
+	}
+
+	// 5. Cross-tenant download & verify MUST return 404.
+	xReq := httptest.NewRequest(http.MethodGet, "/api/v1/trust-cases/"+okonkwoCaseID+"/documents/"+docV2.ID+"/download", nil)
+	xReq.Header.Set("X-Sandbox-Firm", "harbor-trust-fiduciary")
+	xRec := httptest.NewRecorder()
+	r.ServeHTTP(xRec, xReq)
+	if xRec.Code != http.StatusNotFound {
+		t.Fatalf("cross-tenant download = %d, want 404", xRec.Code)
+	}
+
+	// 6. Archive Vance and confirm document generation fails closed with 422 case_locked.
+	aReq := httptest.NewRequest(http.MethodPatch, "/api/v1/trust-cases/"+vanceCaseID+"/status", bytes.NewBufferString(`{"status":"archived"}`))
+	aReq.Header.Set("X-Sandbox-Firm", "apex-estate-counsel")
+	aRec := httptest.NewRecorder()
+	r.ServeHTTP(aRec, aReq)
+	if aRec.Code != http.StatusOK {
+		t.Fatalf("archive vance = %d", aRec.Code)
+	}
+	lockReq := httptest.NewRequest(http.MethodPost, "/api/v1/trust-cases/"+vanceCaseID+"/documents/generate", bytes.NewBufferString(`{"doc_type":"sovereign_recovery_kit"}`))
+	lockReq.Header.Set("X-Sandbox-Firm", "apex-estate-counsel")
+	lockRec := httptest.NewRecorder()
+	r.ServeHTTP(lockRec, lockReq)
+	if lockRec.Code != http.StatusUnprocessableEntity || !strings.Contains(lockRec.Body.String(), "case_locked") {
+		t.Fatalf("archived generate = %d %s, want 422 case_locked", lockRec.Code, lockRec.Body.String())
 	}
 }
 

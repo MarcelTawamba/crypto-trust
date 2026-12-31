@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Clock,
   Copy,
+  Download,
   ExternalLink,
   Eye,
   EyeOff,
@@ -27,10 +28,12 @@ import { ALLOWED_STATUS_TRANSITIONS } from '../types/domain';
 import type {
   CaseStatus,
   CreateInvitationResponse,
+  DocType,
   EncryptedEnvelope,
   InviteRole,
   TrustCaseDetail,
   VaultBalanceResponse,
+  VerifyDocumentResponse,
 } from '../types/domain';
 import { StatusBadge, chainLabel, formatTopology, shortenHex } from './StatusBadge';
 import { SafeVaultWizard } from './SafeVaultWizard';
@@ -99,8 +102,59 @@ export function TrustCaseDrawer({
   const [wizardOpen, setWizardOpen] = useState(false);
   const [balances, setBalances] = useState<Record<string, VaultBalanceResponse>>({});
   const [balanceBusy, setBalanceBusy] = useState<Record<string, boolean>>({});
+  const [docBusy, setDocBusy] = useState<string | null>(null);
+  const [docError, setDocError] = useState<string | null>(null);
+  const [docVerify, setDocVerify] = useState<Record<string, VerifyDocumentResponse>>({});
 
   const verifiedVault = detail?.vaults.find((v) => v.is_verified);
+
+  const handleGenerateDoc = async (docType: DocType) => {
+    if (!detail) return;
+    setDocBusy(docType);
+    setDocError(null);
+    try {
+      await api.generateDocument(ctx, detail.trust_case.id, docType);
+      await onRefresh(detail.trust_case.id);
+    } catch (err) {
+      setDocError(
+        err instanceof ApiError ? `${err.code}: ${err.message}` : 'Failed to generate PDF.',
+      );
+    } finally {
+      setDocBusy(null);
+    }
+  };
+
+  const handleDownloadDoc = async (docId: string, docType: DocType, version: number) => {
+    if (!detail) return;
+    setDocBusy(`dl-${docId}`);
+    setDocError(null);
+    try {
+      await api.downloadDocument(
+        ctx,
+        detail.trust_case.id,
+        docId,
+        `crypto-trust-${docType}-v${version}.pdf`,
+      );
+    } catch (err) {
+      setDocError(err instanceof Error ? err.message : 'Download failed.');
+    } finally {
+      setDocBusy(null);
+    }
+  };
+
+  const handleVerifyDoc = async (docId: string) => {
+    if (!detail) return;
+    setDocBusy(`ver-${docId}`);
+    setDocError(null);
+    try {
+      const res = await api.verifyDocument(ctx, detail.trust_case.id, docId);
+      setDocVerify((p) => ({ ...p, [docId]: res }));
+    } catch (err) {
+      setDocError(err instanceof Error ? err.message : 'Verification failed.');
+    } finally {
+      setDocBusy(null);
+    }
+  };
 
   const loadVaultBalance = async (caseId: string, vaultId: string) => {
     setBalanceBusy((p) => ({ ...p, [vaultId]: true }));
@@ -985,31 +1039,109 @@ export function TrustCaseDrawer({
 
               {/* SHA-256 Documents */}
               <section>
-                <div className="mb-2 flex items-center gap-2 text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
-                  <FileText className="h-4 w-4 text-brand" />
-                  Versioned Legal Exhibits (SHA-256 Fingerprinted)
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                    <FileText className="h-4 w-4 text-brand" />
+                    Versioned Legal Exhibits (SHA-256 Fingerprinted)
+                  </div>
+                  {canManageCase && !isArchived && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {(
+                        [
+                          { type: 'digital_asset_schedule', label: '+ Exhibit A' },
+                          { type: 'letter_of_instruction', label: '+ Letter' },
+                          { type: 'sovereign_recovery_kit', label: '+ Recovery Kit' },
+                        ] as const
+                      ).map((btn) => (
+                        <button
+                          key={btn.type}
+                          type="button"
+                          disabled={docBusy === btn.type}
+                          onClick={() => void handleGenerateDoc(btn.type)}
+                          style={{ backgroundColor: 'var(--firm-primary)' }}
+                          className="rounded-md px-2.5 py-1 text-[11px] font-medium text-white hover:opacity-90 disabled:opacity-50"
+                        >
+                          {docBusy === btn.type ? 'Generating…' : btn.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
+                {docError && (
+                  <div className="mb-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800 dark:border-rose-800/70 dark:bg-rose-950/60 dark:text-rose-200">
+                    {docError}
+                  </div>
+                )}
                 {detail.documents.length === 0 ? (
                   <p className="rounded-xl border border-dashed border-slate-300 bg-slate-50 p-4 text-sm text-slate-600 dark:border-slate-700 dark:bg-slate-950/50 dark:text-slate-400">
-                    Draft exhibits are generated in Phase 4 once the vault is verified.
+                    No exhibits generated yet. Attorneys can generate provisional drafts anytime or
+                    final PDFs once the 2-of-3 Safe vault is deployed.
                   </p>
                 ) : (
                   <div className="divide-y divide-slate-100 rounded-xl border border-slate-200 dark:divide-slate-800 dark:border-slate-800">
-                    {detail.documents.map((doc) => (
-                      <div key={doc.id} className="p-3.5">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-sm font-medium text-slate-900 dark:text-slate-100">
-                            {DOC_LABELS[doc.doc_type] ?? doc.doc_type}
-                          </span>
-                          <span className="rounded bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
-                            v{doc.version}
-                          </span>
+                    {detail.documents.map((doc) => {
+                      const vr = docVerify[doc.id];
+                      return (
+                        <div key={doc.id} className="p-3.5 space-y-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span className="truncate text-sm font-medium text-slate-900 dark:text-slate-100">
+                                {DOC_LABELS[doc.doc_type] ?? doc.doc_type}
+                              </span>
+                              <span className="rounded bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                                v{doc.version}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <button
+                                type="button"
+                                disabled={docBusy === `ver-${doc.id}`}
+                                onClick={() => void handleVerifyDoc(doc.id)}
+                                className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                              >
+                                <ShieldCheck className="h-3 w-3" />
+                                Verify SHA-256
+                              </button>
+                              <button
+                                type="button"
+                                disabled={docBusy === `dl-${doc.id}`}
+                                onClick={() =>
+                                  void handleDownloadDoc(doc.id, doc.doc_type, doc.version)
+                                }
+                                className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                              >
+                                <Download className="h-3 w-3" />
+                                PDF
+                              </button>
+                            </div>
+                          </div>
+                          <div className="font-mono text-[11px] text-slate-500 break-all dark:text-slate-400">
+                            SHA-256: {doc.sha256_hash}
+                          </div>
+                          {vr && (
+                            <div
+                              className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-[11px] font-medium ${
+                                vr.verified
+                                  ? 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-800/70 dark:bg-emerald-950/50 dark:text-emerald-200'
+                                  : 'border-rose-200 bg-rose-50 text-rose-800 dark:border-rose-800/70 dark:bg-rose-950/50 dark:text-rose-200'
+                              }`}
+                            >
+                              {vr.verified ? (
+                                <>
+                                  <CheckCircle2 className="h-3.5 w-3.5" />
+                                  SHA-256 Verified ({(vr.size_bytes / 1024).toFixed(1)} KB)
+                                </>
+                              ) : (
+                                <>
+                                  <ShieldAlert className="h-3.5 w-3.5" />
+                                  Hash Mismatch Detected
+                                </>
+                              )}
+                            </div>
+                          )}
                         </div>
-                        <div className="mt-1 font-mono text-[11px] text-slate-500 break-all dark:text-slate-400">
-                          SHA-256: {doc.sha256_hash}
-                        </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </section>

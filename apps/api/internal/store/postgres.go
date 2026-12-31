@@ -1074,6 +1074,88 @@ func (s *PostgresStore) GetVaultByID(ctx context.Context, firmID, caseID, vaultI
 	return v, err
 }
 
+func (s *PostgresStore) CreateDocumentRecord(ctx context.Context, firmID, caseID, actorUserID uuid.UUID, docType, storagePath, sha256Hash string) (domain.Document, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return domain.Document{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var status string
+	if err := tx.QueryRow(ctx, `SELECT status FROM trust_cases WHERE firm_id = $1 AND id = $2 FOR UPDATE`, firmID, caseID).Scan(&status); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.Document{}, ErrNotFound
+		}
+		return domain.Document{}, err
+	}
+	if status == domain.CaseStatusArchived {
+		return domain.Document{}, ErrCaseLocked
+	}
+
+	var doc domain.Document
+	err = tx.QueryRow(ctx, `
+		INSERT INTO documents (firm_id, trust_case_id, doc_type, storage_path, sha256_hash, version, generated_by_user_id)
+		VALUES (
+			$1, $2, $3, $4, $5,
+			COALESCE((SELECT MAX(version) FROM documents WHERE firm_id = $1 AND trust_case_id = $2 AND doc_type = $3), 0) + 1,
+			$6
+		)
+		RETURNING id, firm_id, trust_case_id, doc_type, storage_path, sha256_hash, version, generated_by_user_id, generated_at
+	`, firmID, caseID, docType, storagePath, sha256Hash, actorUserID).Scan(
+		&doc.ID, &doc.FirmID, &doc.TrustCaseID, &doc.DocType, &doc.StoragePath,
+		&doc.SHA256Hash, &doc.Version, &doc.GeneratedByUserID, &doc.GeneratedAt,
+	)
+	if err != nil {
+		return domain.Document{}, err
+	}
+
+	meta, _ := json.Marshal(map[string]any{
+		"doc_type":    doc.DocType,
+		"version":     doc.Version,
+		"sha256_hash": doc.SHA256Hash,
+	})
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO audit_logs (firm_id, trust_case_id, actor_user_id, action, metadata)
+		VALUES ($1, $2, $3, 'document.generated', $4)
+	`, firmID, caseID, actorUserID, meta); err != nil {
+		return domain.Document{}, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return domain.Document{}, err
+	}
+	return doc, nil
+}
+
+func (s *PostgresStore) GetDocumentByID(ctx context.Context, firmID, caseID, docID uuid.UUID) (domain.Document, error) {
+	var doc domain.Document
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, firm_id, trust_case_id, doc_type, storage_path, sha256_hash, version, generated_by_user_id, generated_at
+		FROM documents
+		WHERE firm_id = $1 AND trust_case_id = $2 AND id = $3
+	`, firmID, caseID, docID).Scan(
+		&doc.ID, &doc.FirmID, &doc.TrustCaseID, &doc.DocType, &doc.StoragePath,
+		&doc.SHA256Hash, &doc.Version, &doc.GeneratedByUserID, &doc.GeneratedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.Document{}, ErrNotFound
+	}
+	return doc, err
+}
+
+func (s *PostgresStore) UpdateDocumentHash(ctx context.Context, firmID, caseID, docID uuid.UUID, sha256Hash string) error {
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE documents SET sha256_hash = $4 WHERE firm_id = $1 AND trust_case_id = $2 AND id = $3
+	`, firmID, caseID, docID, sha256Hash)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 func (s *PostgresStore) ListAuditLogs(ctx context.Context, firmID uuid.UUID, limit int) ([]domain.AuditLog, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50

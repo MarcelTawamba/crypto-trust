@@ -75,6 +75,9 @@ type Store interface {
 	VerifySignerSignature(ctx context.Context, firmID, caseID, signerID, actorUserID uuid.UUID, signature string) (domain.VaultSigner, error)
 	FinalizeVaultDeployment(ctx context.Context, firmID, caseID, actorUserID uuid.UUID, input domain.DeployVaultInput) (domain.Vault, error)
 	GetVaultByID(ctx context.Context, firmID, caseID, vaultID uuid.UUID) (domain.Vault, error)
+	CreateDocumentRecord(ctx context.Context, firmID, caseID, actorUserID uuid.UUID, docType, storagePath, sha256Hash string) (domain.Document, error)
+	GetDocumentByID(ctx context.Context, firmID, caseID, docID uuid.UUID) (domain.Document, error)
+	UpdateDocumentHash(ctx context.Context, firmID, caseID, docID uuid.UUID, sha256Hash string) error
 	ListAuditLogs(ctx context.Context, firmID uuid.UUID, limit int) ([]domain.AuditLog, error)
 	AppendAuditLog(ctx context.Context, entry domain.AuditLog) (domain.AuditLog, error)
 }

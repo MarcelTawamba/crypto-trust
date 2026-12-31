@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"log/slog"
 	"net/http"
 	"time"
@@ -9,14 +10,17 @@ import (
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/go-chi/cors"
 	"github.com/marceltawamba/crypto-trust/apps/api/internal/auth"
+	"github.com/marceltawamba/crypto-trust/apps/api/internal/docstore"
 	"github.com/marceltawamba/crypto-trust/apps/api/internal/domain"
 	"github.com/marceltawamba/crypto-trust/apps/api/internal/ethrpc"
 	"github.com/marceltawamba/crypto-trust/apps/api/internal/guardrails"
+	"github.com/marceltawamba/crypto-trust/apps/api/internal/pdfgen"
 	"github.com/marceltawamba/crypto-trust/apps/api/internal/store"
 )
 
 type Config struct {
 	Store              store.Store
+	BlobStore          docstore.BlobStore
 	BalanceReader      *ethrpc.BalanceReader
 	Logger             *slog.Logger
 	SandboxMode        bool
@@ -30,9 +34,19 @@ func NewRouter(cfg Config) http.Handler {
 		logger = slog.Default()
 	}
 
+	blobStore := cfg.BlobStore
+	if blobStore == nil {
+		blobStore = docstore.NewMemoryBlobStore()
+	}
+
 	balanceReader := cfg.BalanceReader
 	if balanceReader == nil {
 		balanceReader = ethrpc.NewBalanceReader("")
+	}
+
+	// Render real PDFs for pre-seeded sandbox documents so Download & Verify work out of the box.
+	if cfg.SandboxMode && cfg.Store.Mode() == "sandbox" {
+		seedSandboxDocumentBlobs(context.Background(), cfg.Store, blobStore, logger)
 	}
 
 	origins := cfg.AllowedCORSOrigins
@@ -49,6 +63,7 @@ func NewRouter(cfg Config) http.Handler {
 		AllowedOrigins:   origins,
 		AllowedMethods:   []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
 		AllowedHeaders:   []string{"Accept", "Authorization", "Content-Type", "X-Sandbox-Firm", "X-Sandbox-Role"},
+		ExposedHeaders:   []string{"X-Document-SHA256", "Content-Disposition"},
 		AllowCredentials: false,
 		MaxAge:           300,
 	}))
@@ -57,6 +72,7 @@ func NewRouter(cfg Config) http.Handler {
 
 	h := &Handlers{
 		store:         cfg.Store,
+		blobStore:     blobStore,
 		balanceReader: balanceReader,
 		logger:        logger,
 		sandboxMode:   cfg.SandboxMode,
@@ -100,6 +116,12 @@ func NewRouter(cfg Config) http.Handler {
 			Post("/trust-cases/{id}/vaults/deploy", h.DeployVault)
 		api.Get("/trust-cases/{id}/vaults/{vaultId}/balance", h.GetVaultBalance)
 
+		// Phase 4: Versioned Legal Exhibit PDFs & SHA-256 Integrity Verification
+		api.With(auth.RequireRoles(domain.RoleFirmAdmin, domain.RoleAttorney)).
+			Post("/trust-cases/{id}/documents/generate", h.GenerateDocument)
+		api.Get("/trust-cases/{id}/documents/{docId}/download", h.DownloadDocument)
+		api.Get("/trust-cases/{id}/documents/{docId}/verify", h.VerifyDocument)
+
 		api.With(auth.RequireRoles(domain.RoleFirmAdmin, domain.RoleAttorney)).
 			Get("/audit-logs", h.ListAuditLogs)
 
@@ -107,6 +129,40 @@ func NewRouter(cfg Config) http.Handler {
 	})
 
 	return r
+}
+
+func seedSandboxDocumentBlobs(ctx context.Context, s store.Store, blobStore docstore.BlobStore, logger *slog.Logger) {
+	firms, err := s.ListFirms(ctx)
+	if err != nil {
+		return
+	}
+	for _, firm := range firms {
+		cases, err := s.ListTrustCases(ctx, firm.ID)
+		if err != nil {
+			continue
+		}
+		for _, tc := range cases {
+			detail, err := s.GetTrustCaseDetail(ctx, firm.ID, tc.ID)
+			if err != nil {
+				continue
+			}
+			for _, doc := range detail.Documents {
+				if _, err := blobStore.Get(ctx, doc.StoragePath); err == nil {
+					continue
+				}
+				pdfBytes, hash, err := pdfgen.Render(doc.DocType, doc.Version, firm, detail)
+				if err != nil {
+					logger.Warn("seed_pdf_render_failed", "doc_id", doc.ID.String(), "error", err.Error())
+					continue
+				}
+				if err := blobStore.Put(ctx, doc.StoragePath, pdfBytes); err != nil {
+					logger.Warn("seed_pdf_store_failed", "doc_id", doc.ID.String(), "error", err.Error())
+					continue
+				}
+				_ = s.UpdateDocumentHash(ctx, firm.ID, tc.ID, doc.ID, hash)
+			}
+		}
+	}
 }
 
 // requestLogger logs metadata only (never request bodies or secrets).

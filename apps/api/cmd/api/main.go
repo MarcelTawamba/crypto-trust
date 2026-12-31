@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/marceltawamba/crypto-trust/apps/api/internal/docstore"
 	"github.com/marceltawamba/crypto-trust/apps/api/internal/ethrpc"
 	"github.com/marceltawamba/crypto-trust/apps/api/internal/httpapi"
 	"github.com/marceltawamba/crypto-trust/apps/api/internal/store"
@@ -69,8 +70,23 @@ func main() {
 		logger.Info("eth_balance_reader_initialized", "source", "sandbox_simulated")
 	}
 
+	var blobStore docstore.BlobStore
+	if docsDir := strings.TrimSpace(os.Getenv("DOCUMENTS_DIR")); docsDir != "" {
+		ls, err := docstore.NewLocalDirStore(docsDir)
+		if err != nil {
+			logger.Error("docstore_init_failed", "error", err.Error())
+			os.Exit(1)
+		}
+		blobStore = ls
+		logger.Info("docstore_initialized", "mode", "local_dir", "dir", docsDir)
+	} else {
+		blobStore = docstore.NewMemoryBlobStore()
+		logger.Info("docstore_initialized", "mode", "memory")
+	}
+
 	router := httpapi.NewRouter(httpapi.Config{
 		Store:              dataStore,
+		BlobStore:          blobStore,
 		BalanceReader:      balanceReader,
 		Logger:             logger,
 		SandboxMode:        sandboxMode,

@@ -1303,6 +1303,94 @@ func (s *MemorySandboxStore) GetVaultByID(_ context.Context, firmID, caseID, vau
 	return domain.Vault{}, ErrNotFound
 }
 
+func (s *MemorySandboxStore) CreateDocumentRecord(_ context.Context, firmID, caseID, actorUserID uuid.UUID, docType, storagePath, sha256Hash string) (domain.Document, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tc, ok := s.cases[caseID]
+	if !ok || tc.FirmID != firmID {
+		return domain.Document{}, ErrNotFound
+	}
+	if tc.Status == domain.CaseStatusArchived {
+		return domain.Document{}, ErrCaseLocked
+	}
+
+	nextVersion := 1
+	for _, existing := range s.documents[caseID] {
+		if existing.DocType == docType && existing.Version >= nextVersion {
+			nextVersion = existing.Version + 1
+		}
+	}
+
+	now := time.Now().UTC()
+	doc := domain.Document{
+		ID:                uuid.New(),
+		FirmID:            firmID,
+		TrustCaseID:       caseID,
+		DocType:           docType,
+		StoragePath:       storagePath,
+		SHA256Hash:        sha256Hash,
+		Version:           nextVersion,
+		GeneratedByUserID: ptr(actorUserID),
+		GeneratedAt:       now,
+	}
+	s.documents[caseID] = append(s.documents[caseID], doc)
+	sort.Slice(s.documents[caseID], func(i, j int) bool {
+		if s.documents[caseID][i].DocType != s.documents[caseID][j].DocType {
+			return s.documents[caseID][i].DocType < s.documents[caseID][j].DocType
+		}
+		return s.documents[caseID][i].Version > s.documents[caseID][j].Version
+	})
+
+	tc.UpdatedAt = now
+	s.cases[caseID] = tc
+
+	s.auditLogs = append(s.auditLogs, domain.AuditLog{
+		ID:          uuid.New(),
+		FirmID:      firmID,
+		TrustCaseID: ptr(caseID),
+		ActorUserID: ptr(actorUserID),
+		Action:      "document.generated",
+		Metadata: map[string]any{
+			"doc_type":    doc.DocType,
+			"version":     doc.Version,
+			"sha256_hash": doc.SHA256Hash,
+		},
+		CreatedAt: now,
+	})
+	return doc, nil
+}
+
+func (s *MemorySandboxStore) GetDocumentByID(_ context.Context, firmID, caseID, docID uuid.UUID) (domain.Document, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	tc, ok := s.cases[caseID]
+	if !ok || tc.FirmID != firmID {
+		return domain.Document{}, ErrNotFound
+	}
+	for _, d := range s.documents[caseID] {
+		if d.ID == docID && d.FirmID == firmID {
+			return d, nil
+		}
+	}
+	return domain.Document{}, ErrNotFound
+}
+
+func (s *MemorySandboxStore) UpdateDocumentHash(_ context.Context, firmID, caseID, docID uuid.UUID, sha256Hash string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	docs := s.documents[caseID]
+	for i := range docs {
+		if docs[i].ID == docID && docs[i].FirmID == firmID {
+			docs[i].SHA256Hash = sha256Hash
+			return nil
+		}
+	}
+	return ErrNotFound
+}
+
 func (s *MemorySandboxStore) ListAuditLogs(_ context.Context, firmID uuid.UUID, limit int) ([]domain.AuditLog, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

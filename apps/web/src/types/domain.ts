@@ -160,16 +160,32 @@ export interface CreateAssetInventoryInput {
   encrypted_notes?: EncryptedEnvelope | null;
 }
 
+export type DocType =
+  | 'digital_asset_schedule'
+  | 'letter_of_instruction'
+  | 'sovereign_recovery_kit';
+
 export interface DocumentRecord {
   id: string;
   firm_id: string;
   trust_case_id: string;
-  doc_type: 'digital_asset_schedule' | 'letter_of_instruction' | 'sovereign_recovery_kit';
+  doc_type: DocType;
   storage_path: string;
   sha256_hash: string;
   version: number;
   generated_by_user_id: string | null;
   generated_at: string;
+}
+
+export interface VerifyDocumentResponse {
+  document_id: string;
+  doc_type: DocType;
+  version: number;
+  expected_sha256: string;
+  actual_sha256: string;
+  verified: boolean;
+  size_bytes: number;
+  checked_at: string;
 }
 
 export interface CheckIn {

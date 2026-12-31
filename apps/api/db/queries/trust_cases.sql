@@ -161,6 +161,20 @@ SET verification_signature = $3, verified_at = now(), verification_nonce = NULL,
 WHERE firm_id = $1 AND id = $2
 RETURNING id, firm_id, vault_id, user_id, signer_role, signer_type, wallet_address, hardware_label, encrypted_location_hint, verification_signature, verified_at, created_at;
 
+-- name: GetDocumentByID :one
+SELECT id, firm_id, trust_case_id, doc_type, storage_path, sha256_hash, version, generated_by_user_id, generated_at
+FROM documents
+WHERE firm_id = $1 AND trust_case_id = $2 AND id = $3;
+
+-- name: CreateDocument :one
+INSERT INTO documents (firm_id, trust_case_id, doc_type, storage_path, sha256_hash, version, generated_by_user_id)
+VALUES (
+    $1, $2, $3, $4, $5,
+    COALESCE((SELECT MAX(version) FROM documents WHERE firm_id = $1 AND trust_case_id = $2 AND doc_type = $3), 0) + 1,
+    $6
+)
+RETURNING id, firm_id, trust_case_id, doc_type, storage_path, sha256_hash, version, generated_by_user_id, generated_at;
+
 -- name: AppendAuditLog :one
 INSERT INTO audit_logs (firm_id, trust_case_id, actor_user_id, action, ip_hash, metadata)
 VALUES ($1, $2, $3, $4, $5, $6)

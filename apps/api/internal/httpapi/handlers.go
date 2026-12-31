@@ -1,23 +1,30 @@
 package httpapi
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/marceltawamba/crypto-trust/apps/api/internal/auth"
+	"github.com/marceltawamba/crypto-trust/apps/api/internal/docstore"
 	"github.com/marceltawamba/crypto-trust/apps/api/internal/domain"
 	"github.com/marceltawamba/crypto-trust/apps/api/internal/ethrpc"
+	"github.com/marceltawamba/crypto-trust/apps/api/internal/pdfgen"
 	"github.com/marceltawamba/crypto-trust/apps/api/internal/store"
 )
 
 type Handlers struct {
 	store         store.Store
+	blobStore     docstore.BlobStore
 	balanceReader *ethrpc.BalanceReader
 	logger        *slog.Logger
 	sandboxMode   bool
@@ -381,6 +388,164 @@ func (h *Handlers) UpdateSignerEncryptedHint(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	writeJSON(w, http.StatusOK, updated)
+}
+
+func (h *Handlers) GenerateDocument(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "missing principal")
+		return
+	}
+	caseID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", "trust case id must be a valid UUID")
+		return
+	}
+
+	var input domain.GenerateDocumentInput
+	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", "request body must be valid JSON")
+		return
+	}
+	docType := strings.TrimSpace(input.DocType)
+	if !pdfgen.IsValidDocType(docType) {
+		writeError(w, http.StatusUnprocessableEntity, "validation_error", "doc_type must be digital_asset_schedule, letter_of_instruction, or sovereign_recovery_kit")
+		return
+	}
+
+	firm, err := h.store.GetFirmByID(r.Context(), p.FirmID)
+	if err != nil {
+		h.handleStoreErr(w, err)
+		return
+	}
+	detail, err := h.store.GetTrustCaseDetail(r.Context(), p.FirmID, caseID)
+	if err != nil {
+		h.handleStoreErr(w, err)
+		return
+	}
+	if detail.TrustCase.Status == domain.CaseStatusArchived {
+		h.handleStoreErr(w, store.ErrCaseLocked)
+		return
+	}
+
+	nextVersion := 1
+	for _, d := range detail.Documents {
+		if d.DocType == docType && d.Version >= nextVersion {
+			nextVersion = d.Version + 1
+		}
+	}
+
+	pdfBytes, shaHex, err := pdfgen.Render(docType, nextVersion, firm, detail)
+	if err != nil {
+		h.logger.Error("pdf_render_error", "error", err.Error())
+		writeError(w, http.StatusInternalServerError, "pdf_render_error", "failed to render PDF document")
+		return
+	}
+
+	storageKey := fmt.Sprintf("firms/%s/cases/%s/%s-v%d-%s.pdf", p.FirmID.String(), caseID.String(), docType, nextVersion, shaHex[:12])
+	if err := h.blobStore.Put(r.Context(), storageKey, pdfBytes); err != nil {
+		h.logger.Error("blob_store_put_error", "error", err.Error())
+		writeError(w, http.StatusInternalServerError, "storage_error", "failed to store generated PDF")
+		return
+	}
+
+	doc, err := h.store.CreateDocumentRecord(r.Context(), p.FirmID, caseID, p.UserID, docType, storageKey, shaHex)
+	if err != nil {
+		h.handleStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, doc)
+}
+
+func (h *Handlers) DownloadDocument(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "missing principal")
+		return
+	}
+	caseID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", "trust case id must be a valid UUID")
+		return
+	}
+	docID, err := uuid.Parse(chi.URLParam(r, "docId"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", "document id must be a valid UUID")
+		return
+	}
+
+	doc, err := h.store.GetDocumentByID(r.Context(), p.FirmID, caseID, docID)
+	if err != nil {
+		h.handleStoreErr(w, err)
+		return
+	}
+
+	data, err := h.blobStore.Get(r.Context(), doc.StoragePath)
+	if err != nil {
+		if errors.Is(err, docstore.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "blob_not_found", "document artifact not found in storage")
+			return
+		}
+		h.logger.Error("blob_store_get_error", "error", err.Error())
+		writeError(w, http.StatusInternalServerError, "storage_error", "failed to load PDF artifact")
+		return
+	}
+
+	fileName := pdfgen.FileName(doc.DocType, doc.Version, caseID.String())
+	w.Header().Set("Content-Type", "application/pdf")
+	w.Header().Set("Content-Disposition", `attachment; filename="`+fileName+`"`)
+	w.Header().Set("X-Document-SHA256", doc.SHA256Hash)
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
+func (h *Handlers) VerifyDocument(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "missing principal")
+		return
+	}
+	caseID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", "trust case id must be a valid UUID")
+		return
+	}
+	docID, err := uuid.Parse(chi.URLParam(r, "docId"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", "document id must be a valid UUID")
+		return
+	}
+
+	doc, err := h.store.GetDocumentByID(r.Context(), p.FirmID, caseID, docID)
+	if err != nil {
+		h.handleStoreErr(w, err)
+		return
+	}
+	data, err := h.blobStore.Get(r.Context(), doc.StoragePath)
+	if err != nil {
+		if errors.Is(err, docstore.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "blob_not_found", "document artifact not found in storage")
+			return
+		}
+		h.logger.Error("blob_store_get_error", "error", err.Error())
+		writeError(w, http.StatusInternalServerError, "storage_error", "failed to load PDF artifact")
+		return
+	}
+
+	sum := sha256.Sum256(data)
+	actual := hex.EncodeToString(sum[:])
+	writeJSON(w, http.StatusOK, domain.VerifyDocumentResponse{
+		DocumentID:     doc.ID,
+		DocType:        doc.DocType,
+		Version:        doc.Version,
+		ExpectedSHA256: doc.SHA256Hash,
+		ActualSHA256:   actual,
+		Verified:       strings.EqualFold(actual, doc.SHA256Hash),
+		SizeBytes:      len(data),
+		CheckedAt:      time.Now().UTC(),
+	})
 }
 
 func (h *Handlers) ListAuditLogs(w http.ResponseWriter, r *http.Request) {

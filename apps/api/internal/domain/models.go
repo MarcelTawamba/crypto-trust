@@ -348,6 +348,21 @@ type Document struct {
 	GeneratedAt       time.Time  `json:"generated_at"`
 }
 
+type GenerateDocumentInput struct {
+	DocType string `json:"doc_type"`
+}
+
+type VerifyDocumentResponse struct {
+	DocumentID     uuid.UUID `json:"document_id"`
+	DocType        string    `json:"doc_type"`
+	Version        int       `json:"version"`
+	ExpectedSHA256 string    `json:"expected_sha256"`
+	ActualSHA256   string    `json:"actual_sha256"`
+	Verified       bool      `json:"verified"`
+	SizeBytes      int       `json:"size_bytes"`
+	CheckedAt      time.Time `json:"checked_at"`
+}
+
 type CheckIn struct {
 	ID                    uuid.UUID  `json:"id"`
 	FirmID                uuid.UUID  `json:"firm_id"`
