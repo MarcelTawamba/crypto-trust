@@ -23,6 +23,11 @@ import {
 } from 'lucide-react';
 import { ApiError, api } from '../lib/api';
 import type { SandboxContext } from '../lib/api';
+import {
+  createSandboxSigner,
+  getSessionSandboxSigner,
+  signWithInjectedWallet,
+} from '../lib/safeWizard';
 import { decryptHint, encryptHint } from '../lib/webCrypto';
 import { ALLOWED_STATUS_TRANSITIONS } from '../types/domain';
 import type {
@@ -106,7 +111,155 @@ export function TrustCaseDrawer({
   const [docError, setDocError] = useState<string | null>(null);
   const [docVerify, setDocVerify] = useState<Record<string, VerifyDocumentResponse>>({});
 
+  const [ciShowForm, setCiShowForm] = useState(false);
+  const [ciSignerId, setCiSignerId] = useState('');
+  const [ciDueDate, setCiDueDate] = useState('');
+  const [ciBusy, setCiBusy] = useState<string | null>(null);
+  const [ciFeedback, setCiFeedback] = useState<Record<string, { ok: boolean; msg: string }>>({});
+  const [ciGlobalMsg, setCiGlobalMsg] = useState<{ ok: boolean; msg: string } | null>(null);
+  const [caseExportMsg, setCaseExportMsg] = useState<{ ok: boolean; msg: string } | null>(null);
+  const [caseExportBusy, setCaseExportBusy] = useState<'csv' | 'json' | null>(null);
+
   const verifiedVault = detail?.vaults.find((v) => v.is_verified);
+
+  const handleScheduleCheckIn = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!detail) return;
+    const signerId = ciSignerId || detail.signers[0]?.id;
+    if (!signerId) return;
+    setCiBusy('schedule');
+    setCiGlobalMsg(null);
+    try {
+      const dueISO = ciDueDate ? new Date(`${ciDueDate}T12:00:00Z`).toISOString() : undefined;
+      await api.scheduleCheckIn(ctx, detail.trust_case.id, signerId, dueISO);
+      setCiShowForm(false);
+      setCiDueDate('');
+      setCiGlobalMsg({ ok: true, msg: 'Annual check-in scheduled.' });
+      await onRefresh(detail.trust_case.id);
+    } catch (err) {
+      setCiGlobalMsg({
+        ok: false,
+        msg: err instanceof ApiError ? `${err.code}: ${err.message}` : 'Failed to schedule.',
+      });
+    } finally {
+      setCiBusy(null);
+    }
+  };
+
+  const handleSweepOverdue = async () => {
+    if (!detail) return;
+    setCiBusy('sweep');
+    setCiGlobalMsg(null);
+    try {
+      const res = await api.sweepOverdueCheckIns(ctx);
+      setCiGlobalMsg({
+        ok: true,
+        msg: `Sweep done: ${res.marked_overdue} overdue check-in(s), ${res.cases_flagged_due} case(s) flagged check_in_due.`,
+      });
+      await onRefresh(detail.trust_case.id);
+    } catch (err) {
+      setCiGlobalMsg({
+        ok: false,
+        msg: err instanceof ApiError ? `${err.code}: ${err.message}` : 'Sweep failed.',
+      });
+    } finally {
+      setCiBusy(null);
+    }
+  };
+
+  const handleCheckInSign = async (
+    checkInId: string,
+    signerWallet: string,
+    mode: 'session' | 'wallet' | 'wrong',
+  ) => {
+    if (!detail) return;
+    setCiBusy(`${mode}-${checkInId}`);
+    setCiFeedback((p) => ({
+      ...p,
+      [checkInId]: { ok: true, msg: 'Issuing Go EIP-191 check-in challenge…' },
+    }));
+    try {
+      const ch = await api.issueCheckInChallenge(ctx, detail.trust_case.id, checkInId);
+      let sig: string;
+      if (mode === 'session') {
+        const s = getSessionSandboxSigner(signerWallet);
+        if (!s) throw new Error('Session ephemeral key not in browser RAM for this wallet.');
+        sig = await s.signMessage(ch.challenge_message);
+      } else if (mode === 'wrong') {
+        const wrong = createSandboxSigner();
+        sig = await wrong.signMessage(ch.challenge_message);
+      } else {
+        sig = await signWithInjectedWallet(
+          signerWallet as `0x${string}`,
+          ch.challenge_message,
+        );
+      }
+      const res = await api.verifyCheckIn(ctx, detail.trust_case.id, checkInId, sig);
+      setCiFeedback((p) => ({
+        ...p,
+        [checkInId]: {
+          ok: true,
+          msg: `Verified via EIP-191. Next annual check-in due ${
+            res.next_check_in ? new Date(res.next_check_in.due_at).toLocaleDateString() : '—'
+          }.`,
+        },
+      }));
+      await onRefresh(detail.trust_case.id);
+    } catch (err) {
+      setCiFeedback((p) => ({
+        ...p,
+        [checkInId]: {
+          ok: false,
+          msg:
+            err instanceof ApiError
+              ? `${err.code}: ${err.message}`
+              : err instanceof Error
+                ? err.message
+                : 'Check-in verification failed.',
+        },
+      }));
+    } finally {
+      setCiBusy(null);
+    }
+  };
+
+  const handleSkipCheckIn = async (checkInId: string) => {
+    if (!detail) return;
+    setCiBusy(`skip-${checkInId}`);
+    setCiGlobalMsg(null);
+    try {
+      await api.skipCheckIn(ctx, detail.trust_case.id, checkInId);
+      await onRefresh(detail.trust_case.id);
+    } catch (err) {
+      setCiGlobalMsg({
+        ok: false,
+        msg: err instanceof ApiError ? `${err.code}: ${err.message}` : 'Failed to skip check-in.',
+      });
+    } finally {
+      setCiBusy(null);
+    }
+  };
+
+  const handleExportCaseAudit = async (format: 'csv' | 'json') => {
+    if (!detail) return;
+    setCaseExportBusy(format);
+    setCaseExportMsg(null);
+    try {
+      const res = await api.exportAuditLogs(ctx, format, detail.trust_case.id);
+      setCaseExportMsg({
+        ok: true,
+        msg: `${res.filename} · SHA-256 ${res.sha256.slice(0, 12)}…`,
+      });
+      await onRefresh(detail.trust_case.id);
+    } catch (err) {
+      setCaseExportMsg({
+        ok: false,
+        msg: err instanceof ApiError ? `${err.code}: ${err.message}` : 'Export failed.',
+      });
+    } finally {
+      setCaseExportBusy(null);
+    }
+  };
 
   const handleGenerateDoc = async (docType: DocType) => {
     if (!detail) return;
@@ -1146,11 +1299,264 @@ export function TrustCaseDrawer({
                 )}
               </section>
 
+              {/* Annual Hardware-Wallet Check-Ins */}
+              <section>
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                    <Clock className="h-4 w-4 text-brand" />
+                    Annual Hardware-Wallet Check-Ins
+                  </div>
+                  {canManageCase && verifiedVault && detail.trust_case.status !== 'archived' && detail.trust_case.status !== 'triggered' && (
+                    <div className="flex flex-wrap gap-1.5">
+                      <button
+                        type="button"
+                        disabled={ciBusy === 'sweep'}
+                        onClick={() => void handleSweepOverdue()}
+                        className="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                      >
+                        {ciBusy === 'sweep' ? 'Sweeping…' : 'Run Overdue Check'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (!ciSignerId && detail.signers[0]) {
+                            setCiSignerId(detail.signers[0].id);
+                          }
+                          setCiShowForm((v) => !v);
+                        }}
+                        style={{ backgroundColor: 'var(--firm-primary)' }}
+                        className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium text-white hover:opacity-90"
+                      >
+                        <Plus className="h-3 w-3" /> Schedule Check-In
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {ciGlobalMsg && (
+                  <div
+                    className={`mb-2 rounded-lg border px-3 py-2 text-xs ${
+                      ciGlobalMsg.ok
+                        ? 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-800/70 dark:bg-emerald-950/50 dark:text-emerald-200'
+                        : 'border-rose-200 bg-rose-50 text-rose-800 dark:border-rose-800/70 dark:bg-rose-950/60 dark:text-rose-200'
+                    }`}
+                  >
+                    {ciGlobalMsg.msg}
+                  </div>
+                )}
+
+                {ciShowForm && (
+                  <form
+                    onSubmit={handleScheduleCheckIn}
+                    className="mb-3 space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs dark:border-slate-800 dark:bg-slate-950/60"
+                  >
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      <select
+                        value={ciSignerId || detail.signers[0]?.id || ''}
+                        onChange={(e) => setCiSignerId(e.target.value)}
+                        className="rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                      >
+                        {detail.signers.map((sg) => (
+                          <option key={sg.id} value={sg.id}>
+                            {ROLE_LABELS[sg.signer_role] ?? sg.signer_role} (
+                            {shortenHex(sg.wallet_address)})
+                          </option>
+                        ))}
+                      </select>
+                      <input
+                        type="date"
+                        value={ciDueDate}
+                        onChange={(e) => setCiDueDate(e.target.value)}
+                        title="Optional due date (defaults to +1 year)"
+                        className="rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                      />
+                    </div>
+                    <div className="flex justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setCiShowForm(false)}
+                        className="rounded border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={ciBusy === 'schedule'}
+                        style={{ backgroundColor: 'var(--firm-primary)' }}
+                        className="rounded px-3 py-1 text-[11px] font-medium text-white hover:opacity-90 disabled:opacity-60"
+                      >
+                        {ciBusy === 'schedule' ? 'Scheduling…' : 'Save Check-In'}
+                      </button>
+                    </div>
+                  </form>
+                )}
+
+                {detail.check_ins.length === 0 ? (
+                  <p className="rounded-xl border border-dashed border-slate-300 bg-slate-50 p-4 text-sm text-slate-600 dark:border-slate-700 dark:bg-slate-950/50 dark:text-slate-400">
+                    No annual check-ins scheduled yet. Deploy a verified 2-of-3 vault to enable
+                    proof-of-life EIP-191 check-ins.
+                  </p>
+                ) : (
+                  <div className="divide-y divide-slate-100 rounded-xl border border-slate-200 dark:divide-slate-800 dark:border-slate-800">
+                    {detail.check_ins.map((ci) => {
+                      const sg = detail.signers.find((s) => s.id === ci.vault_signer_id);
+                      const isOpen = ci.status === 'pending' || ci.status === 'overdue';
+                      const canSignCI =
+                        isOpen &&
+                        !!sg &&
+                        detail.trust_case.status !== 'archived' &&
+                        detail.trust_case.status !== 'triggered' &&
+                        (ctx.role === 'firm_admin' ||
+                          ctx.role === 'attorney' ||
+                          ctx.role === 'client' ||
+                          ctx.role === 'successor');
+                      const hasSessionKey = sg ? !!getSessionSandboxSigner(sg.wallet_address) : false;
+                      const fb = ciFeedback[ci.id];
+                      const badgeClass =
+                        ci.status === 'completed'
+                          ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800/70'
+                          : ci.status === 'overdue'
+                            ? 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-800/70'
+                            : ci.status === 'skipped'
+                              ? 'bg-slate-100 text-slate-600 border-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700'
+                              : 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800/70';
+
+                      return (
+                        <div key={ci.id} className="p-3.5 space-y-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                                  {sg ? ROLE_LABELS[sg.signer_role] ?? sg.signer_role : 'Vault Signer'}
+                                </span>
+                                <span
+                                  className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase ${badgeClass}`}
+                                >
+                                  {ci.status}
+                                </span>
+                              </div>
+                              <div className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                                Due {new Date(ci.due_at).toLocaleDateString()}
+                                {sg && (
+                                  <>
+                                    {' · '}
+                                    <span className="font-mono">{shortenHex(sg.wallet_address)}</span>
+                                  </>
+                                )}
+                                {ci.completed_at && (
+                                  <> · Signed {new Date(ci.completed_at).toLocaleDateString()}</>
+                                )}
+                              </div>
+                            </div>
+                            {canSignCI && sg && (
+                              <div className="flex flex-wrap gap-1.5 shrink-0">
+                                {hasSessionKey && (
+                                  <button
+                                    type="button"
+                                    disabled={ciBusy !== null}
+                                    onClick={() =>
+                                      void handleCheckInSign(ci.id, sg.wallet_address, 'session')
+                                    }
+                                    style={{ backgroundColor: 'var(--firm-primary)' }}
+                                    className="rounded px-2.5 py-1 text-[11px] font-medium text-white hover:opacity-90 disabled:opacity-50"
+                                  >
+                                    Sign (Session Key)
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  disabled={ciBusy !== null}
+                                  onClick={() =>
+                                    void handleCheckInSign(ci.id, sg.wallet_address, 'wallet')
+                                  }
+                                  className="rounded border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                                >
+                                  Sign w/ Wallet
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={ciBusy !== null}
+                                  onClick={() =>
+                                    void handleCheckInSign(ci.id, sg.wallet_address, 'wrong')
+                                  }
+                                  className="rounded border border-rose-200 bg-rose-50 px-2 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-100 disabled:opacity-50 dark:border-rose-800/70 dark:bg-rose-950/50 dark:text-rose-300"
+                                >
+                                  Test Wrong Key
+                                </button>
+                                {canManageCase && (
+                                  <button
+                                    type="button"
+                                    disabled={ciBusy !== null}
+                                    onClick={() => void handleSkipCheckIn(ci.id)}
+                                    className="rounded border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                                  >
+                                    Skip
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                          {fb && (
+                            <div
+                              className={`flex items-start gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] ${
+                                fb.ok
+                                  ? 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-800/70 dark:bg-emerald-950/50 dark:text-emerald-200'
+                                  : 'border-rose-200 bg-rose-50 text-rose-800 dark:border-rose-800/70 dark:bg-rose-950/50 dark:text-rose-200'
+                              }`}
+                            >
+                              {fb.ok ? (
+                                <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                              ) : (
+                                <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                              )}
+                              <span className="break-words">{fb.msg}</span>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+
               {/* Case Audit Trail */}
               <section>
-                <div className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
-                  Case Audit Events (Append-Only)
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                    Case Audit Events (Append-Only)
+                  </div>
+                  {canManageCase && (
+                    <div className="flex gap-1.5">
+                      <button
+                        type="button"
+                        disabled={caseExportBusy !== null}
+                        onClick={() => void handleExportCaseAudit('csv')}
+                        className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                      >
+                        <Download className="h-3 w-3" /> CSV
+                      </button>
+                      <button
+                        type="button"
+                        disabled={caseExportBusy !== null}
+                        onClick={() => void handleExportCaseAudit('json')}
+                        className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                      >
+                        <Download className="h-3 w-3" /> JSON
+                      </button>
+                    </div>
+                  )}
                 </div>
+                {caseExportMsg && (
+                  <div
+                    className={`mb-2 rounded-lg border px-2.5 py-1.5 font-mono text-[11px] ${
+                      caseExportMsg.ok
+                        ? 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-800/70 dark:bg-emerald-950/50 dark:text-emerald-200'
+                        : 'border-rose-200 bg-rose-50 text-rose-800 dark:border-rose-800/70 dark:bg-rose-950/50 dark:text-rose-200'
+                    }`}
+                  >
+                    {caseExportMsg.msg}
+                  </div>
+                )}
                 {detail.audit_logs.length === 0 ? (
                   <p className="text-sm text-slate-500 dark:text-slate-400">
                     No audit events recorded yet.

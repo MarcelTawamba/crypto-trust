@@ -1,11 +1,14 @@
 package httpapi
 
 import (
+	"bytes"
 	"crypto/sha256"
+	"encoding/csv"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -15,6 +18,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/marceltawamba/crypto-trust/apps/api/internal/auth"
+	"github.com/marceltawamba/crypto-trust/apps/api/internal/billing"
 	"github.com/marceltawamba/crypto-trust/apps/api/internal/docstore"
 	"github.com/marceltawamba/crypto-trust/apps/api/internal/domain"
 	"github.com/marceltawamba/crypto-trust/apps/api/internal/ethrpc"
@@ -26,6 +30,7 @@ type Handlers struct {
 	store         store.Store
 	blobStore     docstore.BlobStore
 	balanceReader *ethrpc.BalanceReader
+	billing       *billing.Service
 	logger        *slog.Logger
 	sandboxMode   bool
 }
@@ -731,10 +736,400 @@ func (h *Handlers) handleStoreErr(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "duplicate_signer_address", err.Error())
 	case errors.Is(err, store.ErrInvalidAddress):
 		writeError(w, http.StatusUnprocessableEntity, "invalid_address", err.Error())
+	case errors.Is(err, store.ErrCheckInClosed):
+		writeError(w, http.StatusConflict, "check_in_closed", err.Error())
 	default:
 		h.logger.Error("store_error", "error", err.Error())
 		writeError(w, http.StatusInternalServerError, "internal_error", "an internal error occurred")
 	}
+}
+
+// --- Phase 5: Annual Check-Ins, Audit Exports & Stripe Billing ---
+
+func (h *Handlers) ScheduleCheckIn(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "missing principal")
+		return
+	}
+	caseID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", "trust case id must be a valid UUID")
+		return
+	}
+	var input domain.ScheduleCheckInInput
+	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", "request body must be valid JSON")
+		return
+	}
+	if input.VaultSignerID == uuid.Nil {
+		writeError(w, http.StatusUnprocessableEntity, "validation_error", "vault_signer_id is required")
+		return
+	}
+	ci, err := h.store.ScheduleCheckIn(r.Context(), p.FirmID, caseID, p.UserID, input)
+	if err != nil {
+		h.handleStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, ci)
+}
+
+func (h *Handlers) IssueCheckInChallenge(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "missing principal")
+		return
+	}
+	caseID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", "trust case id must be a valid UUID")
+		return
+	}
+	checkInID, err := uuid.Parse(chi.URLParam(r, "checkInId"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", "check-in id must be a valid UUID")
+		return
+	}
+	resp, err := h.store.IssueCheckInChallenge(r.Context(), p.FirmID, caseID, checkInID, p.UserID)
+	if err != nil {
+		h.handleStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (h *Handlers) VerifyCheckInSignature(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "missing principal")
+		return
+	}
+	caseID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", "trust case id must be a valid UUID")
+		return
+	}
+	checkInID, err := uuid.Parse(chi.URLParam(r, "checkInId"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", "check-in id must be a valid UUID")
+		return
+	}
+	var input domain.VerifyCheckInInput
+	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", "request body must be valid JSON")
+		return
+	}
+	if strings.TrimSpace(input.Signature) == "" {
+		writeError(w, http.StatusUnprocessableEntity, "validation_error", "signature is required")
+		return
+	}
+	resp, err := h.store.VerifyCheckInSignature(r.Context(), p.FirmID, caseID, checkInID, p.UserID, input.Signature)
+	if err != nil {
+		h.handleStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (h *Handlers) SkipCheckIn(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "missing principal")
+		return
+	}
+	caseID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", "trust case id must be a valid UUID")
+		return
+	}
+	checkInID, err := uuid.Parse(chi.URLParam(r, "checkInId"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", "check-in id must be a valid UUID")
+		return
+	}
+	ci, err := h.store.SkipCheckIn(r.Context(), p.FirmID, caseID, checkInID, p.UserID)
+	if err != nil {
+		h.handleStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, ci)
+}
+
+func (h *Handlers) SweepCheckIns(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "missing principal")
+		return
+	}
+	res, err := h.store.SweepOverdueCheckIns(r.Context(), &p.FirmID, time.Now().UTC())
+	if err != nil {
+		h.handleStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func sanitizeCSVCell(v string) string {
+	if v == "" {
+		return ""
+	}
+	switch v[0] {
+	case '=', '+', '-', '@', '\t', '\r':
+		return "'" + v
+	default:
+		return v
+	}
+}
+
+func (h *Handlers) ExportAuditLogs(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "missing principal")
+		return
+	}
+	format := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format")))
+	if format == "" {
+		format = "csv"
+	}
+	if format != "csv" && format != "json" {
+		writeError(w, http.StatusUnprocessableEntity, "validation_error", "format must be csv or json")
+		return
+	}
+	limit := 500
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 && n <= 1000 {
+			limit = n
+		}
+	}
+	var caseIDPtr *uuid.UUID
+	if rawCase := strings.TrimSpace(r.URL.Query().Get("case_id")); rawCase != "" {
+		parsed, err := uuid.Parse(rawCase)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_id", "case_id must be a valid UUID")
+			return
+		}
+		caseIDPtr = &parsed
+	}
+
+	firm, err := h.store.GetFirmByID(r.Context(), p.FirmID)
+	if err != nil {
+		h.handleStoreErr(w, err)
+		return
+	}
+	logs, err := h.store.ListAuditLogsFiltered(r.Context(), p.FirmID, caseIDPtr, limit)
+	if err != nil {
+		h.handleStoreErr(w, err)
+		return
+	}
+
+	now := time.Now().UTC()
+	var (
+		body        []byte
+		contentType string
+	)
+	if format == "csv" {
+		var buf bytes.Buffer
+		cw := csv.NewWriter(&buf)
+		_ = cw.Write([]string{"id", "firm_id", "trust_case_id", "actor_user_id", "action", "created_at", "metadata_json"})
+		for _, l := range logs {
+			tcStr := ""
+			if l.TrustCaseID != nil {
+				tcStr = l.TrustCaseID.String()
+			}
+			actorStr := ""
+			if l.ActorUserID != nil {
+				actorStr = l.ActorUserID.String()
+			}
+			metaJSON, _ := json.Marshal(l.Metadata)
+			_ = cw.Write([]string{
+				sanitizeCSVCell(l.ID.String()),
+				sanitizeCSVCell(l.FirmID.String()),
+				sanitizeCSVCell(tcStr),
+				sanitizeCSVCell(actorStr),
+				sanitizeCSVCell(l.Action),
+				sanitizeCSVCell(l.CreatedAt.UTC().Format(time.RFC3339)),
+				sanitizeCSVCell(string(metaJSON)),
+			})
+		}
+		cw.Flush()
+		if err := cw.Error(); err != nil {
+			writeError(w, http.StatusInternalServerError, "export_error", "failed to generate CSV export")
+			return
+		}
+		body = buf.Bytes()
+		contentType = "text/csv; charset=utf-8"
+	} else {
+		payload := map[string]any{
+			"firm_id":     firm.ID,
+			"firm_name":   firm.Name,
+			"case_id":     caseIDPtr,
+			"exported_at": now.Format(time.RFC3339),
+			"format":      "json",
+			"count":       len(logs),
+			"audit_logs":  logs,
+		}
+		encoded, err := json.MarshalIndent(payload, "", "  ")
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "export_error", "failed to generate JSON export")
+			return
+		}
+		body = encoded
+		contentType = "application/json; charset=utf-8"
+	}
+
+	sum := sha256.Sum256(body)
+	digest := hex.EncodeToString(sum[:])
+
+	_, _ = h.store.AppendAuditLog(r.Context(), domain.AuditLog{
+		FirmID:      p.FirmID,
+		TrustCaseID: caseIDPtr,
+		ActorUserID: &p.UserID,
+		Action:      "audit.exported",
+		Metadata: map[string]any{
+			"format":      format,
+			"row_count":   len(logs),
+			"sha256_hash": digest,
+		},
+		CreatedAt: now,
+	})
+
+	fileName := fmt.Sprintf("crypto-trust-audit-%s-%s.%s", firm.Slug, now.Format("20060102"), format)
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Content-Disposition", `attachment; filename="`+fileName+`"`)
+	w.Header().Set("X-Export-SHA256", digest)
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(body)
+}
+
+func (h *Handlers) GetBillingSummary(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "missing principal")
+		return
+	}
+	firm, err := h.store.GetFirmByID(r.Context(), p.FirmID)
+	if err != nil {
+		h.handleStoreErr(w, err)
+		return
+	}
+	cases, err := h.store.ListTrustCases(r.Context(), p.FirmID)
+	if err != nil {
+		h.handleStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, h.billing.Summary(firm, cases))
+}
+
+func (h *Handlers) CreateCheckoutSession(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "missing principal")
+		return
+	}
+	var input domain.CreateCheckoutSessionInput
+	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", "request body must be valid JSON")
+		return
+	}
+	firm, err := h.store.GetFirmByID(r.Context(), p.FirmID)
+	if err != nil {
+		h.handleStoreErr(w, err)
+		return
+	}
+	cases, err := h.store.ListTrustCases(r.Context(), p.FirmID)
+	if err != nil {
+		h.handleStoreErr(w, err)
+		return
+	}
+	activeCount := billing.CountActiveBillableCases(cases)
+	sess, err := h.billing.CreateCheckoutSession(r.Context(), firm, strings.TrimSpace(input.Plan), activeCount)
+	if err != nil {
+		switch {
+		case errors.Is(err, billing.ErrInvalidPlan):
+			writeError(w, http.StatusUnprocessableEntity, "invalid_plan", err.Error())
+		case errors.Is(err, billing.ErrBillingDisabled):
+			writeError(w, http.StatusConflict, "billing_disabled", err.Error())
+		default:
+			h.logger.Error("stripe_checkout_error", "error", err.Error())
+			writeError(w, http.StatusBadGateway, "billing_provider_error", "failed to create Stripe Checkout session")
+		}
+		return
+	}
+	_, _ = h.store.AppendAuditLog(r.Context(), domain.AuditLog{
+		FirmID:      p.FirmID,
+		ActorUserID: &p.UserID,
+		Action:      "billing.checkout_initiated",
+		Metadata:    map[string]any{"plan": sess.Plan, "active_billable_cases": activeCount},
+	})
+	writeJSON(w, http.StatusCreated, sess)
+}
+
+func (h *Handlers) CreatePortalSession(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "missing principal")
+		return
+	}
+	firm, err := h.store.GetFirmByID(r.Context(), p.FirmID)
+	if err != nil {
+		h.handleStoreErr(w, err)
+		return
+	}
+	sess, err := h.billing.CreatePortalSession(r.Context(), firm)
+	if err != nil {
+		switch {
+		case errors.Is(err, billing.ErrBillingDisabled):
+			writeError(w, http.StatusConflict, "billing_disabled", err.Error())
+		case errors.Is(err, billing.ErrNoStripeCustomer):
+			writeError(w, http.StatusUnprocessableEntity, "no_stripe_customer", err.Error())
+		default:
+			h.logger.Error("stripe_portal_error", "error", err.Error())
+			writeError(w, http.StatusBadGateway, "billing_provider_error", "failed to create Stripe billing portal session")
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, sess)
+}
+
+func (h *Handlers) HandleStripeWebhook(w http.ResponseWriter, r *http.Request) {
+	payload, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_payload", "failed to read webhook body")
+		return
+	}
+	sig := r.Header.Get("Stripe-Signature")
+	upd, err := h.billing.VerifyAndParseWebhook(payload, sig)
+	if err != nil {
+		switch {
+		case errors.Is(err, billing.ErrWebhookUnconfigured):
+			writeError(w, http.StatusServiceUnavailable, "billing_webhook_unconfigured", err.Error())
+		default:
+			writeError(w, http.StatusBadRequest, "invalid_webhook_signature", err.Error())
+		}
+		return
+	}
+	if upd.ShouldApply {
+		var custPtr *string
+		if upd.StripeCustomerID != "" {
+			c := upd.StripeCustomerID
+			custPtr = &c
+		}
+		if _, err := h.store.UpdateFirmBilling(r.Context(), upd.FirmID, upd.SubscriptionStatus, custPtr); err != nil {
+			h.logger.Warn("stripe_webhook_apply_failed", "event", upd.EventType, "error", err.Error())
+		} else {
+			_, _ = h.store.AppendAuditLog(r.Context(), domain.AuditLog{
+				FirmID: upd.FirmID,
+				Action: "billing.webhook_processed",
+				Metadata: map[string]any{
+					"event_type":          upd.EventType,
+					"subscription_status": upd.SubscriptionStatus,
+				},
+			})
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"received": true, "event_type": upd.EventType})
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {

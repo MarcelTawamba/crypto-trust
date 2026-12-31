@@ -40,6 +40,20 @@ func BuildSignerChallengeMessage(caseID, signerRole, walletAddress, nonce string
 	)
 }
 
+// BuildCheckInChallengeMessage builds the exact deterministic EIP-191 message
+// signed during an annual hardware-wallet check-in proof-of-life event.
+func BuildCheckInChallengeMessage(caseID, checkInID, signerRole, walletAddress, nonce string, expiresAt time.Time) string {
+	return fmt.Sprintf(
+		"Crypto Trust — Annual Hardware Wallet Check-In Proof\n\nTrust Case ID: %s\nCheck-In ID: %s\nSigner Role: %s\nWallet Address: %s\nNonce: %s\nExpires At: %s\n\nNotice: Signing confirms continued wallet access only. Zero funds are moved.",
+		caseID,
+		checkInID,
+		signerRole,
+		walletAddress,
+		nonce,
+		expiresAt.UTC().Format(time.RFC3339),
+	)
+}
+
 // VerifyEIP191 recovers the secp256k1 signer of an EIP-191 personal_sign message
 // and asserts that it matches expectedAddress (case-insensitive).
 func VerifyEIP191(message, sigHex, expectedAddress string) (string, error) {

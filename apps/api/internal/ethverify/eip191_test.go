@@ -99,3 +99,33 @@ func TestNormalizeAddress(t *testing.T) {
 		t.Fatalf("expected ErrInvalidAddress, got %v", err)
 	}
 }
+
+func TestVerifyCheckInChallengeMessage(t *testing.T) {
+	keyA, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatalf("generate keyA: %v", err)
+	}
+	addrA := crypto.PubkeyToAddress(keyA.PublicKey).Hex()
+
+	keyB, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatalf("generate keyB: %v", err)
+	}
+
+	expires := time.Now().UTC().Add(15 * time.Minute).Truncate(time.Second)
+	msg := BuildCheckInChallengeMessage("case-1", "checkin-1", "grantor_primary", addrA, "deadbeef01020304", expires)
+
+	sigA := signEIP191(t, keyA, msg, true)
+	rec, err := VerifyEIP191(msg, sigA, addrA)
+	if err != nil {
+		t.Fatalf("expected valid check-in signature, got %v", err)
+	}
+	if rec != addrA {
+		t.Fatalf("recovered = %s, want %s", rec, addrA)
+	}
+
+	sigB := signEIP191(t, keyB, msg, true)
+	if _, err := VerifyEIP191(msg, sigB, addrA); !errors.Is(err, ErrSignatureMismatch) {
+		t.Fatalf("expected ErrSignatureMismatch for wrong signer, got %v", err)
+	}
+}

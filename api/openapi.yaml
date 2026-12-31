@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Crypto Trust B2B2C API
-  version: 0.4.0
+  version: 0.5.0
   description: >
     Zero-custody workflow API bridging legal estate trusts with non-custodial
     2-of-3 multi-sig vaults. All mutating JSON requests are screened by the
@@ -317,6 +317,120 @@ paths:
       operationId: listAuditLogs
       responses:
         "200": { description: Audit log events }
+  /api/v1/audit-logs/export:
+    get:
+      summary: Export append-only audit logs as CSV or JSON with X-Export-SHA256 digest
+      operationId: exportAuditLogs
+      parameters:
+        - name: format
+          in: query
+          schema: { type: string, enum: [csv, json], default: csv }
+        - name: case_id
+          in: query
+          schema: { type: string, format: uuid }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 1000, default: 500 }
+      responses:
+        "200": { description: CSV or JSON download with X-Export-SHA256 header }
+        "403": { description: Insufficient role permissions }
+        "404": { description: case_id not found in current firm }
+  /api/v1/trust-cases/{id}/check-ins:
+    post:
+      summary: Schedule an annual hardware-wallet check-in for a vault signer
+      operationId: scheduleCheckIn
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "201": { description: Check-in scheduled }
+        "422": { description: Case locked or vault unverified }
+  /api/v1/trust-cases/{id}/check-ins/{checkInId}/challenge:
+    post:
+      summary: Issue a single-use EIP-191 check-in challenge for the assigned signer wallet
+      operationId: issueCheckInChallenge
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: checkInId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Challenge message and nonce }
+        "409": { description: Check-in already closed }
+  /api/v1/trust-cases/{id}/check-ins/{checkInId}/verify:
+    post:
+      summary: Verify EIP-191 check-in proof and auto-schedule the next annual check-in
+      operationId: verifyCheckInSignature
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: checkInId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Check-in completed and next annual check-in scheduled }
+        "410": { description: Challenge expired }
+        "422": { description: Signature mismatch or missing challenge }
+  /api/v1/trust-cases/{id}/check-ins/{checkInId}/skip:
+    post:
+      summary: Skip a pending or overdue check-in (attorney or firm_admin)
+      operationId: skipCheckIn
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: checkInId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Check-in skipped }
+  /api/v1/check-ins/sweep:
+    post:
+      summary: Sweep past-due pending check-ins and flag active cases as check_in_due
+      operationId: sweepCheckIns
+      responses:
+        "200": { description: Sweep result summary }
+  /api/v1/billing/summary:
+    get:
+      summary: Return firm billing summary and Pay-As-You-Go vs Firm Pro cost estimate
+      operationId: getBillingSummary
+      responses:
+        "200": { description: Billing summary and feature-flag state }
+  /api/v1/billing/checkout-session:
+    post:
+      summary: Create a Stripe Checkout session (firm_admin only, gated by BILLING_ENABLED)
+      operationId: createCheckoutSession
+      responses:
+        "201": { description: Stripe Checkout URL }
+        "403": { description: Requires firm_admin role }
+        "409": { description: Billing disabled in beta pilot mode }
+  /api/v1/billing/portal-session:
+    post:
+      summary: Create a Stripe Customer Portal session (firm_admin only)
+      operationId: createPortalSession
+      responses:
+        "200": { description: Stripe Billing Portal URL }
+        "403": { description: Requires firm_admin role }
+        "409": { description: Billing disabled in beta pilot mode }
+  /api/v1/billing/webhook:
+    post:
+      summary: Stripe webhook receiver verified with Stripe-Signature HMAC
+      operationId: handleStripeWebhook
+      responses:
+        "200": { description: Event acknowledged }
+        "400": { description: Invalid signature or payload }
+        "503": { description: Webhook verification secret not configured }
   /api/v1/guardrails/test-scan:
     post:
       summary: Test a JSON payload against the zero-custody secret scanner middleware

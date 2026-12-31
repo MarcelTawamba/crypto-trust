@@ -129,17 +129,23 @@ export function ArchitectureView() {
               secret scanner, white-label portal shell.
             </li>
             <li>
-              <strong className="text-slate-900 dark:text-slate-100">Phase 2 (Current):</strong>{' '}
-              Case lifecycle state machine, magic-link invitations, <code>asset_inventory</code>{' '}
-              intake, Web Crypto AES-256-GCM browser encryptor.
+              <strong className="text-slate-900 dark:text-slate-100">Phase 2:</strong> Case
+              lifecycle state machine, magic-link invitations, <code>asset_inventory</code> intake,
+              Web Crypto AES-256-GCM browser encryptor.
             </li>
             <li>
               <strong className="text-slate-900 dark:text-slate-100">Phase 3:</strong> Safe{'{'}Core
-              {'}'} SDK on Base Sepolia + Go EIP-191 <code>ecrecover</code> signer verification.
+              {'}'} 2-of-3 wizard on Base Sepolia + Go EIP-191 <code>ecrecover</code> signer
+              verification &amp; read-only balances.
             </li>
             <li>
-              <strong className="text-slate-900 dark:text-slate-100">Phase 4–5:</strong> SHA-256
-              Exhibit A / Recovery Kit PDFs, annual check-ins, Pay-As-You-Go Stripe billing.
+              <strong className="text-slate-900 dark:text-slate-100">Phase 4:</strong> Pure-Go
+              SHA-256 PDF generator (Exhibit A, Letter of Instruction, Sovereign Recovery Kit).
+            </li>
+            <li>
+              <strong className="text-slate-900 dark:text-slate-100">Phase 5 (Current):</strong>{' '}
+              Annual EIP-191 check-ins &amp; overdue sweep, CSV/JSON audit export, feature-flagged{' '}
+              <code>stripe-go/v81</code> billing, and distroless Cloud Run image.
             </li>
           </ul>
         </div>

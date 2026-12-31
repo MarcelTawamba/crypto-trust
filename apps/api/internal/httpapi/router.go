@@ -10,6 +10,7 @@ import (
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/go-chi/cors"
 	"github.com/marceltawamba/crypto-trust/apps/api/internal/auth"
+	"github.com/marceltawamba/crypto-trust/apps/api/internal/billing"
 	"github.com/marceltawamba/crypto-trust/apps/api/internal/docstore"
 	"github.com/marceltawamba/crypto-trust/apps/api/internal/domain"
 	"github.com/marceltawamba/crypto-trust/apps/api/internal/ethrpc"
@@ -22,6 +23,8 @@ type Config struct {
 	Store              store.Store
 	BlobStore          docstore.BlobStore
 	BalanceReader      *ethrpc.BalanceReader
+	Billing            *billing.Service
+	StaticDir          string
 	Logger             *slog.Logger
 	SandboxMode        bool
 	AllowedCORSOrigins []string
@@ -44,6 +47,11 @@ func NewRouter(cfg Config) http.Handler {
 		balanceReader = ethrpc.NewBalanceReader("")
 	}
 
+	billingSvc := cfg.Billing
+	if billingSvc == nil {
+		billingSvc = billing.NewService(billing.Config{Enabled: false})
+	}
+
 	// Render real PDFs for pre-seeded sandbox documents so Download & Verify work out of the box.
 	if cfg.SandboxMode && cfg.Store.Mode() == "sandbox" {
 		seedSandboxDocumentBlobs(context.Background(), cfg.Store, blobStore, logger)
@@ -62,8 +70,8 @@ func NewRouter(cfg Config) http.Handler {
 	r.Use(cors.Handler(cors.Options{
 		AllowedOrigins:   origins,
 		AllowedMethods:   []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
-		AllowedHeaders:   []string{"Accept", "Authorization", "Content-Type", "X-Sandbox-Firm", "X-Sandbox-Role"},
-		ExposedHeaders:   []string{"X-Document-SHA256", "Content-Disposition"},
+		AllowedHeaders:   []string{"Accept", "Authorization", "Content-Type", "X-Sandbox-Firm", "X-Sandbox-Role", "Stripe-Signature"},
+		ExposedHeaders:   []string{"X-Document-SHA256", "X-Export-SHA256", "Content-Disposition"},
 		AllowCredentials: false,
 		MaxAge:           300,
 	}))
@@ -74,6 +82,7 @@ func NewRouter(cfg Config) http.Handler {
 		store:         cfg.Store,
 		blobStore:     blobStore,
 		balanceReader: balanceReader,
+		billing:       billingSvc,
 		logger:        logger,
 		sandboxMode:   cfg.SandboxMode,
 	}
@@ -83,6 +92,9 @@ func NewRouter(cfg Config) http.Handler {
 	// Public magic-link token routes (still protected by SecretScannerMiddleware).
 	r.Get("/api/v1/invitations/{token}", h.GetInvitationPreview)
 	r.Post("/api/v1/invitations/{token}/accept", h.AcceptInvitation)
+
+	// Public Stripe webhook route (verified via Stripe HMAC signature).
+	r.Post("/api/v1/billing/webhook", h.HandleStripeWebhook)
 
 	r.Route("/api/v1", func(api chi.Router) {
 		api.Use(auth.Middleware(cfg.Store, cfg.SandboxMode, cfg.TokenVerifier))
@@ -122,11 +134,36 @@ func NewRouter(cfg Config) http.Handler {
 		api.Get("/trust-cases/{id}/documents/{docId}/download", h.DownloadDocument)
 		api.Get("/trust-cases/{id}/documents/{docId}/verify", h.VerifyDocument)
 
+		// Phase 5: Annual Check-Ins, Overdue Sweep, Audit Exports & Stripe Billing
+		api.With(auth.RequireRoles(domain.RoleFirmAdmin, domain.RoleAttorney)).
+			Post("/trust-cases/{id}/check-ins", h.ScheduleCheckIn)
+		api.With(auth.RequireRoles(domain.RoleFirmAdmin, domain.RoleAttorney, domain.RoleClient, domain.RoleSuccessor)).
+			Post("/trust-cases/{id}/check-ins/{checkInId}/challenge", h.IssueCheckInChallenge)
+		api.With(auth.RequireRoles(domain.RoleFirmAdmin, domain.RoleAttorney, domain.RoleClient, domain.RoleSuccessor)).
+			Post("/trust-cases/{id}/check-ins/{checkInId}/verify", h.VerifyCheckInSignature)
+		api.With(auth.RequireRoles(domain.RoleFirmAdmin, domain.RoleAttorney)).
+			Post("/trust-cases/{id}/check-ins/{checkInId}/skip", h.SkipCheckIn)
+		api.With(auth.RequireRoles(domain.RoleFirmAdmin, domain.RoleAttorney)).
+			Post("/check-ins/sweep", h.SweepCheckIns)
+
 		api.With(auth.RequireRoles(domain.RoleFirmAdmin, domain.RoleAttorney)).
 			Get("/audit-logs", h.ListAuditLogs)
+		api.With(auth.RequireRoles(domain.RoleFirmAdmin, domain.RoleAttorney)).
+			Get("/audit-logs/export", h.ExportAuditLogs)
+
+		api.With(auth.RequireRoles(domain.RoleFirmAdmin, domain.RoleAttorney)).
+			Get("/billing/summary", h.GetBillingSummary)
+		api.With(auth.RequireRoles(domain.RoleFirmAdmin)).
+			Post("/billing/checkout-session", h.CreateCheckoutSession)
+		api.With(auth.RequireRoles(domain.RoleFirmAdmin)).
+			Post("/billing/portal-session", h.CreatePortalSession)
 
 		api.Post("/guardrails/test-scan", h.TestSecretScan)
 	})
+
+	if cfg.StaticDir != "" {
+		r.NotFound(spaFileHandler(cfg.StaticDir).ServeHTTP)
+	}
 
 	return r
 }

@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   Building2,
+  CreditCard,
+  Download,
   FileCheck2,
   FolderKanban,
   Layers,
@@ -27,10 +29,11 @@ import { TrustCaseDrawer } from './components/TrustCaseDrawer';
 import { NewTrustCaseModal } from './components/NewTrustCaseModal';
 import { GuardrailLab } from './components/GuardrailLab';
 import { ArchitectureView } from './components/ArchitectureView';
+import { BillingView } from './components/BillingView';
 import { InviteAcceptView } from './components/InviteAcceptView';
 import { ThemeToggle } from './components/ThemeToggle';
 
-type Tab = 'cases' | 'guardrails' | 'audit' | 'architecture';
+type Tab = 'cases' | 'guardrails' | 'audit' | 'billing' | 'architecture';
 
 function extractInviteToken(pathname: string): string | null {
   const m = pathname.match(/^\/invite\/([^/]+)\/?$/);
@@ -57,6 +60,8 @@ export default function App() {
   const [selectedDetail, setSelectedDetail] = useState<TrustCaseDetail | null>(null);
   const [drawerLoading, setDrawerLoading] = useState(false);
   const [newModalOpen, setNewModalOpen] = useState(false);
+  const [exportStatus, setExportStatus] = useState<{ ok: boolean; msg: string } | null>(null);
+  const [exportBusy, setExportBusy] = useState<'csv' | 'json' | null>(null);
 
   const ctx = useMemo(() => ({ firmSlug, role }), [firmSlug, role]);
   const currentFirm = useMemo(
@@ -185,8 +190,30 @@ export default function App() {
     { id: 'cases', label: 'Trust Cases', icon: FolderKanban },
     { id: 'guardrails', label: 'Guardrail Lab', icon: Terminal },
     { id: 'audit', label: 'Audit Trail', icon: Activity },
+    { id: 'billing', label: 'Billing', icon: CreditCard },
     { id: 'architecture', label: 'Architecture', icon: Layers },
   ];
+
+  const handleExportAudit = async (format: 'csv' | 'json') => {
+    setExportBusy(format);
+    setExportStatus(null);
+    try {
+      const res = await api.exportAuditLogs(ctx, format);
+      setExportStatus({
+        ok: true,
+        msg: `Downloaded ${res.filename} · SHA-256: ${res.sha256.slice(0, 16)}…${res.sha256.slice(-8)}`,
+      });
+      const logs = await api.listAuditLogs(ctx, 50);
+      setAuditLogs(logs);
+    } catch (err) {
+      setExportStatus({
+        ok: false,
+        msg: err instanceof ApiError ? `${err.code}: ${err.message}` : 'Audit export failed.',
+      });
+    } finally {
+      setExportBusy(null);
+    }
+  };
 
   return (
     <div className="min-h-screen flex bg-slate-50 dark:bg-slate-950 transition-colors">
@@ -302,6 +329,7 @@ export default function App() {
               {tab === 'cases' && 'Trust Cases'}
               {tab === 'guardrails' && 'Guardrail Lab'}
               {tab === 'audit' && 'Audit Trail'}
+              {tab === 'billing' && 'Billing & Plans'}
               {tab === 'architecture' && 'Architecture & Security'}
             </h1>
             <p className="text-xs text-slate-500 dark:text-slate-400">
@@ -501,15 +529,50 @@ export default function App() {
 
           {tab === 'audit' && (
             <section className="rounded-2xl border border-slate-200 bg-white overflow-hidden dark:border-slate-800 dark:bg-slate-900">
-              <div className="border-b border-slate-200 px-5 py-3.5 dark:border-slate-800">
-                <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  Append-Only Firm Audit Trail
-                </h2>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Protected by PostgreSQL trigger <code>trg_audit_logs_immutable</code>. Never logs
-                  secrets or request bodies.
-                </p>
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-5 py-3.5 dark:border-slate-800">
+                <div>
+                  <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    Append-Only Firm Audit Trail
+                  </h2>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Protected by PostgreSQL trigger <code>trg_audit_logs_immutable</code>. Never
+                    logs secrets or request bodies.
+                  </p>
+                </div>
+                {(role === 'attorney' || role === 'firm_admin') && (
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={exportBusy !== null}
+                      onClick={() => void handleExportAudit('csv')}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      {exportBusy === 'csv' ? 'Exporting…' : 'Export CSV'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={exportBusy !== null}
+                      onClick={() => void handleExportAudit('json')}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      {exportBusy === 'json' ? 'Exporting…' : 'Export JSON'}
+                    </button>
+                  </div>
+                )}
               </div>
+              {exportStatus && (
+                <div
+                  className={`border-b px-5 py-2.5 text-xs font-mono ${
+                    exportStatus.ok
+                      ? 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-800/70 dark:bg-emerald-950/50 dark:text-emerald-200'
+                      : 'border-rose-200 bg-rose-50 text-rose-800 dark:border-rose-800/70 dark:bg-rose-950/50 dark:text-rose-200'
+                  }`}
+                >
+                  {exportStatus.msg}
+                </div>
+              )}
               {role !== 'attorney' && role !== 'firm_admin' ? (
                 <div className="p-6 text-sm text-slate-600 dark:text-slate-400">
                   Switch role to <strong>Attorney</strong> or <strong>Firm Admin</strong> to view
@@ -549,6 +612,8 @@ export default function App() {
               )}
             </section>
           )}
+
+          {tab === 'billing' && <BillingView ctx={ctx} />}
 
           {tab === 'architecture' && <ArchitectureView />}
         </main>

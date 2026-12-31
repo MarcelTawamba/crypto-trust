@@ -179,3 +179,22 @@ RETURNING id, firm_id, trust_case_id, doc_type, storage_path, sha256_hash, versi
 INSERT INTO audit_logs (firm_id, trust_case_id, actor_user_id, action, ip_hash, metadata)
 VALUES ($1, $2, $3, $4, $5, $6)
 RETURNING id, firm_id, trust_case_id, actor_user_id, action, ip_hash, metadata, created_at;
+
+-- name: CreateCheckIn :one
+INSERT INTO check_ins (firm_id, trust_case_id, vault_signer_id, due_at, status)
+VALUES ($1, $2, $3, $4, 'pending')
+RETURNING id, firm_id, trust_case_id, vault_signer_id, due_at, completed_at, verification_signature, status, created_at;
+
+-- name: CompleteCheckIn :one
+UPDATE check_ins
+SET status = 'completed', completed_at = $4, verification_signature = $5, verification_nonce = NULL
+WHERE firm_id = $1 AND trust_case_id = $2 AND id = $3
+RETURNING id, firm_id, trust_case_id, vault_signer_id, due_at, completed_at, verification_signature, status, created_at;
+
+-- name: UpdateFirmBilling :one
+UPDATE firms
+SET subscription_status = COALESCE(NULLIF($2, ''), subscription_status),
+    stripe_customer_id = COALESCE(NULLIF($3, ''), stripe_customer_id),
+    updated_at = now()
+WHERE id = $1
+RETURNING id, name, slug, brand_primary_color, logo_url, jurisdiction_state, subscription_status, stripe_customer_id, created_at, updated_at;

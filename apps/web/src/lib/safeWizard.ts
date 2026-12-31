@@ -92,6 +92,10 @@ export interface EphemeralSandboxSigner {
   signMessage: (message: string) => Promise<Hex>;
 }
 
+// Strictly in-RAM map (never persisted to localStorage, sessionStorage, or server)
+// so a signer generated during this browser session can also sign an annual check-in.
+const sessionSandboxSigners = new Map<string, EphemeralSandboxSigner>();
+
 /**
  * Generates an ephemeral secp256k1 key strictly in browser RAM so visitors
  * without MetaMask can execute REAL EIP-191 signatures verified by Go's
@@ -99,10 +103,16 @@ export interface EphemeralSandboxSigner {
  */
 export function createSandboxSigner(): EphemeralSandboxSigner {
   const account = privateKeyToAccount(generatePrivateKey());
-  return {
+  const signer: EphemeralSandboxSigner = {
     address: account.address,
     signMessage: (message: string) => account.signMessage({ message }),
   };
+  sessionSandboxSigners.set(account.address.toLowerCase(), signer);
+  return signer;
+}
+
+export function getSessionSandboxSigner(address: string): EphemeralSandboxSigner | undefined {
+  return sessionSandboxSigners.get(address.trim().toLowerCase());
 }
 
 /**

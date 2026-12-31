@@ -4,6 +4,7 @@ import {
   createSandboxSigner,
   encodeCreateProxyWithNonceData,
   encodeSafeSetupData,
+  getSessionSandboxSigner,
   simulateSandboxSafeDeployment,
 } from './safeWizard';
 
@@ -43,5 +44,17 @@ describe('safeWizard helpers', () => {
     const out = simulateSandboxSafeDeployment([...owners], 2, 42n);
     expect(out.vaultAddress).toMatch(/^0x[0-9a-fA-F]{40}$/);
     expect(out.deploymentTxHash).toMatch(/^0x[0-9a-fA-F]{64}$/);
+  });
+
+  it('retrieves session-scoped ephemeral signer from RAM for annual check-in signing', async () => {
+    const s = createSandboxSigner();
+    const fetched = getSessionSandboxSigner(s.address.toLowerCase());
+    expect(fetched).toBeDefined();
+    expect(fetched?.address).toBe(s.address);
+
+    const msg = 'Crypto Trust — Annual Hardware Wallet Check-In Proof\nNonce: ci1234';
+    const sig = await fetched!.signMessage(msg);
+    expect(await verifyMessage({ address: s.address, message: msg, signature: sig })).toBe(true);
+    expect(getSessionSandboxSigner('0x000000000000000000000000000000000000dead')).toBeUndefined();
   });
 });

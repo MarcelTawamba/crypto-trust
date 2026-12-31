@@ -23,8 +23,11 @@ type MemorySandboxStore struct {
 	assetInventory   map[uuid.UUID][]domain.AssetInventoryItem
 	documents        map[uuid.UUID][]domain.Document
 	checkIns         map[uuid.UUID][]domain.CheckIn
+	checkInNonces    map[uuid.UUID]string
 	auditLogs        []domain.AuditLog
 }
+
+var _ Store = (*MemorySandboxStore)(nil)
 
 type pendingChallenge struct {
 	nonce     string
@@ -44,6 +47,7 @@ func NewMemorySandboxStore() *MemorySandboxStore {
 		assetInventory:   make(map[uuid.UUID][]domain.AssetInventoryItem),
 		documents:        make(map[uuid.UUID][]domain.Document),
 		checkIns:         make(map[uuid.UUID][]domain.CheckIn),
+		checkInNonces:    make(map[uuid.UUID]string),
 	}
 	s.seed()
 	return s
@@ -276,7 +280,18 @@ func (s *MemorySandboxStore) seed() {
 
 	s.checkIns[vanceCaseID] = []domain.CheckIn{
 		{
-			ID:            uuid.New(),
+			ID:                    uuid.MustParse("ffff1111-1111-4111-8111-000000000001"),
+			FirmID:                apexID,
+			TrustCaseID:           vanceCaseID,
+			VaultSignerID:         grantorPrimaryID,
+			DueAt:                 now.AddDate(0, -3, 0),
+			CompletedAt:           ptr(now.AddDate(0, -3, 0)),
+			VerificationSignature: ptr("0xseed...ci01"),
+			Status:                "completed",
+			CreatedAt:             now.AddDate(0, -3, -7),
+		},
+		{
+			ID:            uuid.MustParse("ffff1111-1111-4111-8111-000000000002"),
 			FirmID:        apexID,
 			TrustCaseID:   vanceCaseID,
 			VaultSignerID: grantorPrimaryID,
@@ -574,12 +589,29 @@ func (s *MemorySandboxStore) GetFirmBySlug(_ context.Context, slug string) (doma
 	return domain.Firm{}, ErrNotFound
 }
 
+func (s *MemorySandboxStore) earliestOpenCheckIn(caseID uuid.UUID) *time.Time {
+	var earliest *time.Time
+	for _, ci := range s.checkIns[caseID] {
+		if ci.Status != "pending" && ci.Status != "overdue" {
+			continue
+		}
+		if earliest == nil || ci.DueAt.Before(*earliest) {
+			t := ci.DueAt
+			earliest = &t
+		}
+	}
+	return earliest
+}
+
 func (s *MemorySandboxStore) ListTrustCases(_ context.Context, firmID uuid.UUID) ([]domain.TrustCase, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := make([]domain.TrustCase, 0)
 	for _, tc := range s.cases {
 		if tc.FirmID == firmID {
+			if next := s.earliestOpenCheckIn(tc.ID); next != nil {
+				tc.NextCheckInAt = next
+			}
 			out = append(out, tc)
 		}
 	}
@@ -593,6 +625,9 @@ func (s *MemorySandboxStore) GetTrustCaseDetail(_ context.Context, firmID, caseI
 	tc, ok := s.cases[caseID]
 	if !ok || tc.FirmID != firmID {
 		return domain.TrustCaseDetail{}, ErrNotFound
+	}
+	if next := s.earliestOpenCheckIn(caseID); next != nil {
+		tc.NextCheckInAt = next
 	}
 
 	caseLogs := make([]domain.AuditLog, 0)
@@ -613,6 +648,10 @@ func (s *MemorySandboxStore) GetTrustCaseDetail(_ context.Context, firmID, caseI
 	assets := make([]domain.AssetInventoryItem, len(s.assetInventory[caseID]))
 	copy(assets, s.assetInventory[caseID])
 
+	checkIns := make([]domain.CheckIn, len(s.checkIns[caseID]))
+	copy(checkIns, s.checkIns[caseID])
+	sort.Slice(checkIns, func(i, j int) bool { return checkIns[i].DueAt.Before(checkIns[j].DueAt) })
+
 	return domain.TrustCaseDetail{
 		TrustCase:      tc,
 		Invitations:    invites,
@@ -620,7 +659,7 @@ func (s *MemorySandboxStore) GetTrustCaseDetail(_ context.Context, firmID, caseI
 		Signers:        signers,
 		AssetInventory: assets,
 		Documents:      nonNil(s.documents[caseID]),
-		CheckIns:       nonNil(s.checkIns[caseID]),
+		CheckIns:       checkIns,
 		AuditLogs:      caseLogs,
 	}, nil
 }
@@ -1391,23 +1430,407 @@ func (s *MemorySandboxStore) UpdateDocumentHash(_ context.Context, firmID, caseI
 	return ErrNotFound
 }
 
-func (s *MemorySandboxStore) ListAuditLogs(_ context.Context, firmID uuid.UUID, limit int) ([]domain.AuditLog, error) {
+func (s *MemorySandboxStore) ScheduleCheckIn(_ context.Context, firmID, caseID, actorUserID uuid.UUID, input domain.ScheduleCheckInInput) (domain.CheckIn, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tc, ok := s.cases[caseID]
+	if !ok || tc.FirmID != firmID {
+		return domain.CheckIn{}, ErrNotFound
+	}
+	if tc.Status == domain.CaseStatusArchived || tc.Status == domain.CaseStatusTriggered {
+		return domain.CheckIn{}, ErrCaseLocked
+	}
+	hasVerified := false
+	for _, v := range s.vaults[caseID] {
+		if v.IsVerified {
+			hasVerified = true
+			break
+		}
+	}
+	if !hasVerified {
+		return domain.CheckIn{}, ErrVaultNotVerified
+	}
+
+	var matchedSigner *domain.VaultSigner
+	for i := range s.signers[caseID] {
+		sg := &s.signers[caseID][i]
+		if sg.ID == input.VaultSignerID && sg.FirmID == firmID {
+			matchedSigner = sg
+			break
+		}
+	}
+	if matchedSigner == nil {
+		return domain.CheckIn{}, ErrNotFound
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	dueAt := now.AddDate(1, 0, 0)
+	if input.DueAt != nil && !input.DueAt.IsZero() {
+		dueAt = input.DueAt.UTC().Truncate(time.Second)
+	}
+
+	ci := domain.CheckIn{
+		ID:            uuid.New(),
+		FirmID:        firmID,
+		TrustCaseID:   caseID,
+		VaultSignerID: matchedSigner.ID,
+		DueAt:         dueAt,
+		Status:        "pending",
+		CreatedAt:     now,
+	}
+	s.checkIns[caseID] = append(s.checkIns[caseID], ci)
+	tc.NextCheckInAt = s.earliestOpenCheckIn(caseID)
+	tc.UpdatedAt = now
+	s.cases[caseID] = tc
+
+	s.auditLogs = append(s.auditLogs, domain.AuditLog{
+		ID:          uuid.New(),
+		FirmID:      firmID,
+		TrustCaseID: ptr(caseID),
+		ActorUserID: ptr(actorUserID),
+		Action:      "checkin.scheduled",
+		Metadata: map[string]any{
+			"check_in_id": ci.ID.String(),
+			"signer_role": matchedSigner.SignerRole,
+			"due_at":      dueAt.Format(time.RFC3339),
+		},
+		CreatedAt: now,
+	})
+	return ci, nil
+}
+
+func (s *MemorySandboxStore) IssueCheckInChallenge(_ context.Context, firmID, caseID, checkInID, actorUserID uuid.UUID) (domain.CheckInChallengeResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tc, ok := s.cases[caseID]
+	if !ok || tc.FirmID != firmID {
+		return domain.CheckInChallengeResponse{}, ErrNotFound
+	}
+	if tc.Status == domain.CaseStatusArchived || tc.Status == domain.CaseStatusTriggered {
+		return domain.CheckInChallengeResponse{}, ErrCaseLocked
+	}
+
+	var ci *domain.CheckIn
+	for i := range s.checkIns[caseID] {
+		if s.checkIns[caseID][i].ID == checkInID && s.checkIns[caseID][i].FirmID == firmID {
+			ci = &s.checkIns[caseID][i]
+			break
+		}
+	}
+	if ci == nil {
+		return domain.CheckInChallengeResponse{}, ErrNotFound
+	}
+	if ci.Status == "completed" || ci.Status == "skipped" {
+		return domain.CheckInChallengeResponse{}, ErrCheckInClosed
+	}
+
+	var signer *domain.VaultSigner
+	for i := range s.signers[caseID] {
+		if s.signers[caseID][i].ID == ci.VaultSignerID && s.signers[caseID][i].FirmID == firmID {
+			signer = &s.signers[caseID][i]
+			break
+		}
+	}
+	if signer == nil {
+		return domain.CheckInChallengeResponse{}, ErrNotFound
+	}
+
+	nonce, err := GenerateChallengeNonce()
+	if err != nil {
+		return domain.CheckInChallengeResponse{}, err
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	expiresAt := now.Add(15 * time.Minute)
+	s.checkInNonces[ci.ID] = EncodeCheckInNonce(nonce, expiresAt)
+
+	msg := ethverify.BuildCheckInChallengeMessage(caseID.String(), ci.ID.String(), signer.SignerRole, signer.WalletAddress, nonce, expiresAt)
+	s.auditLogs = append(s.auditLogs, domain.AuditLog{
+		ID:          uuid.New(),
+		FirmID:      firmID,
+		TrustCaseID: ptr(caseID),
+		ActorUserID: ptr(actorUserID),
+		Action:      "checkin.challenge_issued",
+		Metadata: map[string]any{
+			"check_in_id": ci.ID.String(),
+			"signer_role": signer.SignerRole,
+		},
+		CreatedAt: now,
+	})
+
+	return domain.CheckInChallengeResponse{
+		CheckIn:             *ci,
+		ChallengeMessage:    msg,
+		Nonce:               nonce,
+		ExpiresAt:           expiresAt,
+		SignerWalletAddress: signer.WalletAddress,
+		SignerRole:          signer.SignerRole,
+	}, nil
+}
+
+func (s *MemorySandboxStore) VerifyCheckInSignature(_ context.Context, firmID, caseID, checkInID, actorUserID uuid.UUID, signature string) (domain.VerifyCheckInResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tc, ok := s.cases[caseID]
+	if !ok || tc.FirmID != firmID {
+		return domain.VerifyCheckInResponse{}, ErrNotFound
+	}
+	if tc.Status == domain.CaseStatusArchived || tc.Status == domain.CaseStatusTriggered {
+		return domain.VerifyCheckInResponse{}, ErrCaseLocked
+	}
+
+	idx := -1
+	for i := range s.checkIns[caseID] {
+		if s.checkIns[caseID][i].ID == checkInID && s.checkIns[caseID][i].FirmID == firmID {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return domain.VerifyCheckInResponse{}, ErrNotFound
+	}
+	ci := s.checkIns[caseID][idx]
+	if ci.Status == "completed" || ci.Status == "skipped" {
+		return domain.VerifyCheckInResponse{}, ErrCheckInClosed
+	}
+
+	rawNonce, hasNonce := s.checkInNonces[ci.ID]
+	if !hasNonce {
+		return domain.VerifyCheckInResponse{}, ErrChallengeMissing
+	}
+	nonce, expiresAt, err := DecodeCheckInNonce(rawNonce)
+	if err != nil {
+		return domain.VerifyCheckInResponse{}, ErrChallengeMissing
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	if now.After(expiresAt) {
+		delete(s.checkInNonces, ci.ID)
+		return domain.VerifyCheckInResponse{}, ErrChallengeExpired
+	}
+
+	var signer *domain.VaultSigner
+	for i := range s.signers[caseID] {
+		if s.signers[caseID][i].ID == ci.VaultSignerID && s.signers[caseID][i].FirmID == firmID {
+			signer = &s.signers[caseID][i]
+			break
+		}
+	}
+	if signer == nil {
+		return domain.VerifyCheckInResponse{}, ErrNotFound
+	}
+
+	msg := ethverify.BuildCheckInChallengeMessage(caseID.String(), ci.ID.String(), signer.SignerRole, signer.WalletAddress, nonce, expiresAt)
+	if _, err := ethverify.VerifyEIP191(msg, signature, signer.WalletAddress); err != nil {
+		return domain.VerifyCheckInResponse{}, ErrSignatureMismatch
+	}
+
+	delete(s.checkInNonces, ci.ID)
+	sig := strings.TrimSpace(signature)
+	ci.Status = "completed"
+	ci.CompletedAt = &now
+	ci.VerificationSignature = &sig
+	s.checkIns[caseID][idx] = ci
+
+	nextCI := domain.CheckIn{
+		ID:            uuid.New(),
+		FirmID:        firmID,
+		TrustCaseID:   caseID,
+		VaultSignerID: signer.ID,
+		DueAt:         now.AddDate(1, 0, 0),
+		Status:        "pending",
+		CreatedAt:     now,
+	}
+	s.checkIns[caseID] = append(s.checkIns[caseID], nextCI)
+
+	if tc.Status == domain.CaseStatusCheckInDue && !s.hasOverdueCheckIn(caseID) {
+		tc.Status = domain.CaseStatusActive
+	}
+	tc.NextCheckInAt = s.earliestOpenCheckIn(caseID)
+	tc.UpdatedAt = now
+	s.cases[caseID] = tc
+
+	s.auditLogs = append(s.auditLogs, domain.AuditLog{
+		ID:          uuid.New(),
+		FirmID:      firmID,
+		TrustCaseID: ptr(caseID),
+		ActorUserID: ptr(actorUserID),
+		Action:      "checkin.completed",
+		Metadata: map[string]any{
+			"check_in_id":      ci.ID.String(),
+			"signer_role":      signer.SignerRole,
+			"next_check_in_id": nextCI.ID.String(),
+			"next_due_at":      nextCI.DueAt.Format(time.RFC3339),
+			"method":           "eip191",
+		},
+		CreatedAt: now,
+	})
+
+	return domain.VerifyCheckInResponse{
+		CheckIn:     ci,
+		NextCheckIn: &nextCI,
+		CaseStatus:  tc.Status,
+	}, nil
+}
+
+func (s *MemorySandboxStore) SkipCheckIn(_ context.Context, firmID, caseID, checkInID, actorUserID uuid.UUID) (domain.CheckIn, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tc, ok := s.cases[caseID]
+	if !ok || tc.FirmID != firmID {
+		return domain.CheckIn{}, ErrNotFound
+	}
+	if tc.Status == domain.CaseStatusArchived || tc.Status == domain.CaseStatusTriggered {
+		return domain.CheckIn{}, ErrCaseLocked
+	}
+
+	idx := -1
+	for i := range s.checkIns[caseID] {
+		if s.checkIns[caseID][i].ID == checkInID && s.checkIns[caseID][i].FirmID == firmID {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return domain.CheckIn{}, ErrNotFound
+	}
+	ci := s.checkIns[caseID][idx]
+	if ci.Status == "completed" || ci.Status == "skipped" {
+		return domain.CheckIn{}, ErrCheckInClosed
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	delete(s.checkInNonces, ci.ID)
+	ci.Status = "skipped"
+	s.checkIns[caseID][idx] = ci
+
+	if tc.Status == domain.CaseStatusCheckInDue && !s.hasOverdueCheckIn(caseID) {
+		tc.Status = domain.CaseStatusActive
+	}
+	tc.NextCheckInAt = s.earliestOpenCheckIn(caseID)
+	tc.UpdatedAt = now
+	s.cases[caseID] = tc
+
+	s.auditLogs = append(s.auditLogs, domain.AuditLog{
+		ID:          uuid.New(),
+		FirmID:      firmID,
+		TrustCaseID: ptr(caseID),
+		ActorUserID: ptr(actorUserID),
+		Action:      "checkin.skipped",
+		Metadata:    map[string]any{"check_in_id": ci.ID.String()},
+		CreatedAt:   now,
+	})
+	return ci, nil
+}
+
+func (s *MemorySandboxStore) hasOverdueCheckIn(caseID uuid.UUID) bool {
+	for _, ci := range s.checkIns[caseID] {
+		if ci.Status == "overdue" {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *MemorySandboxStore) SweepOverdueCheckIns(_ context.Context, firmID *uuid.UUID, now time.Time) (domain.CheckInSweepResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	ts := now.UTC().Truncate(time.Second)
+	result := domain.CheckInSweepResult{CheckedAt: ts}
+
+	for caseID, tc := range s.cases {
+		if firmID != nil && tc.FirmID != *firmID {
+			continue
+		}
+		if tc.Status == domain.CaseStatusArchived || tc.Status == domain.CaseStatusTriggered {
+			continue
+		}
+		caseMarked := 0
+		for i := range s.checkIns[caseID] {
+			ci := &s.checkIns[caseID][i]
+			if ci.Status == "pending" && ci.DueAt.Before(ts) {
+				ci.Status = "overdue"
+				result.MarkedOverdue++
+				caseMarked++
+				s.auditLogs = append(s.auditLogs, domain.AuditLog{
+					ID:          uuid.New(),
+					FirmID:      tc.FirmID,
+					TrustCaseID: ptr(caseID),
+					Action:      "checkin.overdue_detected",
+					Metadata: map[string]any{
+						"check_in_id": ci.ID.String(),
+						"due_at":      ci.DueAt.Format(time.RFC3339),
+					},
+					CreatedAt: ts,
+				})
+			}
+		}
+		if caseMarked > 0 {
+			if tc.Status == domain.CaseStatusActive {
+				tc.Status = domain.CaseStatusCheckInDue
+				result.CasesFlaggedDue++
+			}
+			tc.NextCheckInAt = s.earliestOpenCheckIn(caseID)
+			tc.UpdatedAt = ts
+			s.cases[caseID] = tc
+		}
+	}
+	return result, nil
+}
+
+func (s *MemorySandboxStore) ListAuditLogs(ctx context.Context, firmID uuid.UUID, limit int) ([]domain.AuditLog, error) {
+	return s.ListAuditLogsFiltered(ctx, firmID, nil, limit)
+}
+
+func (s *MemorySandboxStore) ListAuditLogsFiltered(_ context.Context, firmID uuid.UUID, caseID *uuid.UUID, limit int) ([]domain.AuditLog, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if limit <= 0 || limit > 200 {
+	if limit <= 0 || limit > 1000 {
 		limit = 50
+	}
+	if caseID != nil {
+		tc, ok := s.cases[*caseID]
+		if !ok || tc.FirmID != firmID {
+			return nil, ErrNotFound
+		}
 	}
 	out := make([]domain.AuditLog, 0)
 	for _, l := range s.auditLogs {
-		if l.FirmID == firmID {
-			out = append(out, l)
+		if l.FirmID != firmID {
+			continue
 		}
+		if caseID != nil && (l.TrustCaseID == nil || *l.TrustCaseID != *caseID) {
+			continue
+		}
+		out = append(out, l)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
 	if len(out) > limit {
 		out = out[:limit]
 	}
 	return out, nil
+}
+
+func (s *MemorySandboxStore) UpdateFirmBilling(_ context.Context, firmID uuid.UUID, subscriptionStatus string, stripeCustomerID *string) (domain.Firm, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f, ok := s.firms[firmID]
+	if !ok {
+		return domain.Firm{}, ErrNotFound
+	}
+	if subscriptionStatus != "" {
+		f.SubscriptionStatus = subscriptionStatus
+	}
+	if stripeCustomerID != nil && strings.TrimSpace(*stripeCustomerID) != "" {
+		cid := strings.TrimSpace(*stripeCustomerID)
+		f.StripeCustomerID = &cid
+	}
+	f.UpdatedAt = time.Now().UTC()
+	s.firms[firmID] = f
+	return f, nil
 }
 
 func (s *MemorySandboxStore) AppendAuditLog(_ context.Context, entry domain.AuditLog) (domain.AuditLog, error) {

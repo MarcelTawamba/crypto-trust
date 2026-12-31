@@ -24,11 +24,13 @@ func NewPostgresStore(pool *pgxpool.Pool) *PostgresStore {
 	return &PostgresStore{pool: pool}
 }
 
+var _ Store = (*PostgresStore)(nil)
+
 func (s *PostgresStore) Mode() string { return "postgres" }
 
 func (s *PostgresStore) ListFirms(ctx context.Context) ([]domain.Firm, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, name, slug, brand_primary_color, logo_url, jurisdiction_state, subscription_status, created_at, updated_at
+		SELECT id, name, slug, brand_primary_color, logo_url, jurisdiction_state, subscription_status, stripe_customer_id, created_at, updated_at
 		FROM firms
 		ORDER BY name ASC
 	`)
@@ -42,7 +44,7 @@ func (s *PostgresStore) ListFirms(ctx context.Context) ([]domain.Firm, error) {
 		var f domain.Firm
 		if err := rows.Scan(
 			&f.ID, &f.Name, &f.Slug, &f.BrandPrimaryColor,
-			&f.LogoURL, &f.JurisdictionState, &f.SubscriptionStatus,
+			&f.LogoURL, &f.JurisdictionState, &f.SubscriptionStatus, &f.StripeCustomerID,
 			&f.CreatedAt, &f.UpdatedAt,
 		); err != nil {
 			return nil, err
@@ -55,12 +57,12 @@ func (s *PostgresStore) ListFirms(ctx context.Context) ([]domain.Firm, error) {
 func (s *PostgresStore) GetFirmByID(ctx context.Context, firmID uuid.UUID) (domain.Firm, error) {
 	var f domain.Firm
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, name, slug, brand_primary_color, logo_url, jurisdiction_state, subscription_status, created_at, updated_at
+		SELECT id, name, slug, brand_primary_color, logo_url, jurisdiction_state, subscription_status, stripe_customer_id, created_at, updated_at
 		FROM firms
 		WHERE id = $1
 	`, firmID).Scan(
 		&f.ID, &f.Name, &f.Slug, &f.BrandPrimaryColor,
-		&f.LogoURL, &f.JurisdictionState, &f.SubscriptionStatus,
+		&f.LogoURL, &f.JurisdictionState, &f.SubscriptionStatus, &f.StripeCustomerID,
 		&f.CreatedAt, &f.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -72,12 +74,12 @@ func (s *PostgresStore) GetFirmByID(ctx context.Context, firmID uuid.UUID) (doma
 func (s *PostgresStore) GetFirmBySlug(ctx context.Context, slug string) (domain.Firm, error) {
 	var f domain.Firm
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, name, slug, brand_primary_color, logo_url, jurisdiction_state, subscription_status, created_at, updated_at
+		SELECT id, name, slug, brand_primary_color, logo_url, jurisdiction_state, subscription_status, stripe_customer_id, created_at, updated_at
 		FROM firms
 		WHERE slug = $1
 	`, slug).Scan(
 		&f.ID, &f.Name, &f.Slug, &f.BrandPrimaryColor,
-		&f.LogoURL, &f.JurisdictionState, &f.SubscriptionStatus,
+		&f.LogoURL, &f.JurisdictionState, &f.SubscriptionStatus, &f.StripeCustomerID,
 		&f.CreatedAt, &f.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -95,7 +97,7 @@ func (s *PostgresStore) ListTrustCases(ctx context.Context, firmID uuid.UUID) ([
 			COALESCE((SELECT COUNT(*) FROM vault_signers vs JOIN vaults v ON v.id = vs.vault_id AND v.firm_id = $1 WHERE vs.firm_id = $1 AND v.trust_case_id = tc.id AND vs.verified_at IS NOT NULL), 0),
 			(SELECT v.vault_address FROM vaults v WHERE v.firm_id = $1 AND v.trust_case_id = tc.id ORDER BY v.created_at ASC LIMIT 1),
 			(SELECT v.chain_id FROM vaults v WHERE v.firm_id = $1 AND v.trust_case_id = tc.id ORDER BY v.created_at ASC LIMIT 1),
-			(SELECT ci.due_at FROM check_ins ci WHERE ci.firm_id = $1 AND ci.trust_case_id = tc.id AND ci.status = 'pending' ORDER BY ci.due_at ASC LIMIT 1),
+			(SELECT ci.due_at FROM check_ins ci WHERE ci.firm_id = $1 AND ci.trust_case_id = tc.id AND ci.status IN ('pending', 'overdue') ORDER BY ci.due_at ASC LIMIT 1),
 			tc.created_at, tc.updated_at
 		FROM trust_cases tc
 		WHERE tc.firm_id = $1
@@ -300,6 +302,15 @@ func (s *PostgresStore) GetTrustCaseDetail(ctx context.Context, firmID, caseID u
 		addr := detail.Vaults[0].VaultAddress
 		detail.TrustCase.VaultAddress = &addr
 		detail.TrustCase.ChainID = detail.Vaults[0].ChainID
+	}
+	for _, ci := range detail.CheckIns {
+		if ci.Status != "pending" && ci.Status != "overdue" {
+			continue
+		}
+		if detail.TrustCase.NextCheckInAt == nil || ci.DueAt.Before(*detail.TrustCase.NextCheckInAt) {
+			t := ci.DueAt
+			detail.TrustCase.NextCheckInAt = &t
+		}
 	}
 
 	return detail, nil
@@ -1156,17 +1167,479 @@ func (s *PostgresStore) UpdateDocumentHash(ctx context.Context, firmID, caseID, 
 	return nil
 }
 
+func (s *PostgresStore) ScheduleCheckIn(ctx context.Context, firmID, caseID, actorUserID uuid.UUID, input domain.ScheduleCheckInInput) (domain.CheckIn, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return domain.CheckIn{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var status string
+	if err := tx.QueryRow(ctx, `SELECT status FROM trust_cases WHERE firm_id = $1 AND id = $2 FOR UPDATE`, firmID, caseID).Scan(&status); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.CheckIn{}, ErrNotFound
+		}
+		return domain.CheckIn{}, err
+	}
+	if status == domain.CaseStatusArchived || status == domain.CaseStatusTriggered {
+		return domain.CheckIn{}, ErrCaseLocked
+	}
+
+	var hasVerified bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM vaults WHERE firm_id = $1 AND trust_case_id = $2 AND is_verified = true)`, firmID, caseID).Scan(&hasVerified); err != nil {
+		return domain.CheckIn{}, err
+	}
+	if !hasVerified {
+		return domain.CheckIn{}, ErrVaultNotVerified
+	}
+
+	var signerRole string
+	if err := tx.QueryRow(ctx, `
+		SELECT vs.signer_role
+		FROM vault_signers vs
+		JOIN vaults v ON v.id = vs.vault_id AND v.firm_id = $1
+		WHERE vs.firm_id = $1 AND v.trust_case_id = $2 AND vs.id = $3
+	`, firmID, caseID, input.VaultSignerID).Scan(&signerRole); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.CheckIn{}, ErrNotFound
+		}
+		return domain.CheckIn{}, err
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	dueAt := now.AddDate(1, 0, 0)
+	if input.DueAt != nil && !input.DueAt.IsZero() {
+		dueAt = input.DueAt.UTC().Truncate(time.Second)
+	}
+
+	var ci domain.CheckIn
+	if err := tx.QueryRow(ctx, `
+		INSERT INTO check_ins (firm_id, trust_case_id, vault_signer_id, due_at, status)
+		VALUES ($1, $2, $3, $4, 'pending')
+		RETURNING id, firm_id, trust_case_id, vault_signer_id, due_at, completed_at, verification_signature, status, created_at
+	`, firmID, caseID, input.VaultSignerID, dueAt).Scan(
+		&ci.ID, &ci.FirmID, &ci.TrustCaseID, &ci.VaultSignerID, &ci.DueAt,
+		&ci.CompletedAt, &ci.VerificationSignature, &ci.Status, &ci.CreatedAt,
+	); err != nil {
+		return domain.CheckIn{}, err
+	}
+
+	meta, _ := json.Marshal(map[string]any{
+		"check_in_id": ci.ID.String(),
+		"signer_role": signerRole,
+		"due_at":      dueAt.Format(time.RFC3339),
+	})
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO audit_logs (firm_id, trust_case_id, actor_user_id, action, metadata)
+		VALUES ($1, $2, $3, 'checkin.scheduled', $4)
+	`, firmID, caseID, actorUserID, meta); err != nil {
+		return domain.CheckIn{}, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE trust_cases SET updated_at = now() WHERE firm_id = $1 AND id = $2`, firmID, caseID); err != nil {
+		return domain.CheckIn{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return domain.CheckIn{}, err
+	}
+	return ci, nil
+}
+
+func (s *PostgresStore) IssueCheckInChallenge(ctx context.Context, firmID, caseID, checkInID, actorUserID uuid.UUID) (domain.CheckInChallengeResponse, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return domain.CheckInChallengeResponse{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var status string
+	if err := tx.QueryRow(ctx, `SELECT status FROM trust_cases WHERE firm_id = $1 AND id = $2 FOR UPDATE`, firmID, caseID).Scan(&status); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.CheckInChallengeResponse{}, ErrNotFound
+		}
+		return domain.CheckInChallengeResponse{}, err
+	}
+	if status == domain.CaseStatusArchived || status == domain.CaseStatusTriggered {
+		return domain.CheckInChallengeResponse{}, ErrCaseLocked
+	}
+
+	var ci domain.CheckIn
+	var signerRole, walletAddress string
+	err = tx.QueryRow(ctx, `
+		SELECT ci.id, ci.firm_id, ci.trust_case_id, ci.vault_signer_id, ci.due_at, ci.completed_at, ci.verification_signature, ci.status, ci.created_at,
+		       vs.signer_role, vs.wallet_address
+		FROM check_ins ci
+		JOIN vault_signers vs ON vs.id = ci.vault_signer_id AND vs.firm_id = $1
+		WHERE ci.firm_id = $1 AND ci.trust_case_id = $2 AND ci.id = $3
+		FOR UPDATE OF ci
+	`, firmID, caseID, checkInID).Scan(
+		&ci.ID, &ci.FirmID, &ci.TrustCaseID, &ci.VaultSignerID, &ci.DueAt, &ci.CompletedAt,
+		&ci.VerificationSignature, &ci.Status, &ci.CreatedAt, &signerRole, &walletAddress,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.CheckInChallengeResponse{}, ErrNotFound
+	}
+	if err != nil {
+		return domain.CheckInChallengeResponse{}, err
+	}
+	if ci.Status == "completed" || ci.Status == "skipped" {
+		return domain.CheckInChallengeResponse{}, ErrCheckInClosed
+	}
+
+	nonce, err := GenerateChallengeNonce()
+	if err != nil {
+		return domain.CheckInChallengeResponse{}, err
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	expiresAt := now.Add(15 * time.Minute)
+	encoded := EncodeCheckInNonce(nonce, expiresAt)
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE check_ins SET verification_nonce = $4 WHERE firm_id = $1 AND trust_case_id = $2 AND id = $3
+	`, firmID, caseID, checkInID, encoded); err != nil {
+		return domain.CheckInChallengeResponse{}, err
+	}
+
+	meta, _ := json.Marshal(map[string]any{
+		"check_in_id": ci.ID.String(),
+		"signer_role": signerRole,
+	})
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO audit_logs (firm_id, trust_case_id, actor_user_id, action, metadata)
+		VALUES ($1, $2, $3, 'checkin.challenge_issued', $4)
+	`, firmID, caseID, actorUserID, meta); err != nil {
+		return domain.CheckInChallengeResponse{}, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return domain.CheckInChallengeResponse{}, err
+	}
+
+	msg := ethverify.BuildCheckInChallengeMessage(caseID.String(), ci.ID.String(), signerRole, walletAddress, nonce, expiresAt)
+	return domain.CheckInChallengeResponse{
+		CheckIn:             ci,
+		ChallengeMessage:    msg,
+		Nonce:               nonce,
+		ExpiresAt:           expiresAt,
+		SignerWalletAddress: walletAddress,
+		SignerRole:          signerRole,
+	}, nil
+}
+
+func (s *PostgresStore) VerifyCheckInSignature(ctx context.Context, firmID, caseID, checkInID, actorUserID uuid.UUID, signature string) (domain.VerifyCheckInResponse, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return domain.VerifyCheckInResponse{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var caseStatus string
+	if err := tx.QueryRow(ctx, `SELECT status FROM trust_cases WHERE firm_id = $1 AND id = $2 FOR UPDATE`, firmID, caseID).Scan(&caseStatus); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.VerifyCheckInResponse{}, ErrNotFound
+		}
+		return domain.VerifyCheckInResponse{}, err
+	}
+	if caseStatus == domain.CaseStatusArchived || caseStatus == domain.CaseStatusTriggered {
+		return domain.VerifyCheckInResponse{}, ErrCaseLocked
+	}
+
+	var ci domain.CheckIn
+	var rawNonce *string
+	var signerRole, walletAddress string
+	err = tx.QueryRow(ctx, `
+		SELECT ci.id, ci.firm_id, ci.trust_case_id, ci.vault_signer_id, ci.due_at, ci.completed_at, ci.verification_nonce, ci.verification_signature, ci.status, ci.created_at,
+		       vs.signer_role, vs.wallet_address
+		FROM check_ins ci
+		JOIN vault_signers vs ON vs.id = ci.vault_signer_id AND vs.firm_id = $1
+		WHERE ci.firm_id = $1 AND ci.trust_case_id = $2 AND ci.id = $3
+		FOR UPDATE OF ci
+	`, firmID, caseID, checkInID).Scan(
+		&ci.ID, &ci.FirmID, &ci.TrustCaseID, &ci.VaultSignerID, &ci.DueAt, &ci.CompletedAt,
+		&rawNonce, &ci.VerificationSignature, &ci.Status, &ci.CreatedAt, &signerRole, &walletAddress,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.VerifyCheckInResponse{}, ErrNotFound
+	}
+	if err != nil {
+		return domain.VerifyCheckInResponse{}, err
+	}
+	if ci.Status == "completed" || ci.Status == "skipped" {
+		return domain.VerifyCheckInResponse{}, ErrCheckInClosed
+	}
+	if rawNonce == nil || *rawNonce == "" {
+		return domain.VerifyCheckInResponse{}, ErrChallengeMissing
+	}
+	nonce, expiresAt, err := DecodeCheckInNonce(*rawNonce)
+	if err != nil {
+		return domain.VerifyCheckInResponse{}, ErrChallengeMissing
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	if now.After(expiresAt) {
+		_, _ = tx.Exec(ctx, `UPDATE check_ins SET verification_nonce = NULL WHERE firm_id = $1 AND id = $2`, firmID, checkInID)
+		_ = tx.Commit(ctx)
+		return domain.VerifyCheckInResponse{}, ErrChallengeExpired
+	}
+
+	msg := ethverify.BuildCheckInChallengeMessage(caseID.String(), ci.ID.String(), signerRole, walletAddress, nonce, expiresAt)
+	if _, err := ethverify.VerifyEIP191(msg, signature, walletAddress); err != nil {
+		return domain.VerifyCheckInResponse{}, ErrSignatureMismatch
+	}
+
+	sig := strings.TrimSpace(signature)
+	err = tx.QueryRow(ctx, `
+		UPDATE check_ins
+		SET status = 'completed', completed_at = $4, verification_signature = $5, verification_nonce = NULL
+		WHERE firm_id = $1 AND trust_case_id = $2 AND id = $3
+		RETURNING id, firm_id, trust_case_id, vault_signer_id, due_at, completed_at, verification_signature, status, created_at
+	`, firmID, caseID, checkInID, now, sig).Scan(
+		&ci.ID, &ci.FirmID, &ci.TrustCaseID, &ci.VaultSignerID, &ci.DueAt,
+		&ci.CompletedAt, &ci.VerificationSignature, &ci.Status, &ci.CreatedAt,
+	)
+	if err != nil {
+		return domain.VerifyCheckInResponse{}, err
+	}
+
+	nextDue := now.AddDate(1, 0, 0)
+	var nextCI domain.CheckIn
+	if err := tx.QueryRow(ctx, `
+		INSERT INTO check_ins (firm_id, trust_case_id, vault_signer_id, due_at, status)
+		VALUES ($1, $2, $3, $4, 'pending')
+		RETURNING id, firm_id, trust_case_id, vault_signer_id, due_at, completed_at, verification_signature, status, created_at
+	`, firmID, caseID, ci.VaultSignerID, nextDue).Scan(
+		&nextCI.ID, &nextCI.FirmID, &nextCI.TrustCaseID, &nextCI.VaultSignerID, &nextCI.DueAt,
+		&nextCI.CompletedAt, &nextCI.VerificationSignature, &nextCI.Status, &nextCI.CreatedAt,
+	); err != nil {
+		return domain.VerifyCheckInResponse{}, err
+	}
+
+	if caseStatus == domain.CaseStatusCheckInDue {
+		var overdueLeft bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM check_ins WHERE firm_id = $1 AND trust_case_id = $2 AND status = 'overdue')`, firmID, caseID).Scan(&overdueLeft); err != nil {
+			return domain.VerifyCheckInResponse{}, err
+		}
+		if !overdueLeft {
+			caseStatus = domain.CaseStatusActive
+			if _, err := tx.Exec(ctx, `UPDATE trust_cases SET status = 'active', updated_at = now() WHERE firm_id = $1 AND id = $2`, firmID, caseID); err != nil {
+				return domain.VerifyCheckInResponse{}, err
+			}
+		}
+	}
+
+	meta, _ := json.Marshal(map[string]any{
+		"check_in_id":      ci.ID.String(),
+		"signer_role":      signerRole,
+		"next_check_in_id": nextCI.ID.String(),
+		"next_due_at":      nextCI.DueAt.Format(time.RFC3339),
+		"method":           "eip191",
+	})
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO audit_logs (firm_id, trust_case_id, actor_user_id, action, metadata)
+		VALUES ($1, $2, $3, 'checkin.completed', $4)
+	`, firmID, caseID, actorUserID, meta); err != nil {
+		return domain.VerifyCheckInResponse{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return domain.VerifyCheckInResponse{}, err
+	}
+
+	return domain.VerifyCheckInResponse{
+		CheckIn:     ci,
+		NextCheckIn: &nextCI,
+		CaseStatus:  caseStatus,
+	}, nil
+}
+
+func (s *PostgresStore) SkipCheckIn(ctx context.Context, firmID, caseID, checkInID, actorUserID uuid.UUID) (domain.CheckIn, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return domain.CheckIn{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var caseStatus string
+	if err := tx.QueryRow(ctx, `SELECT status FROM trust_cases WHERE firm_id = $1 AND id = $2 FOR UPDATE`, firmID, caseID).Scan(&caseStatus); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.CheckIn{}, ErrNotFound
+		}
+		return domain.CheckIn{}, err
+	}
+	if caseStatus == domain.CaseStatusArchived || caseStatus == domain.CaseStatusTriggered {
+		return domain.CheckIn{}, ErrCaseLocked
+	}
+
+	var currentStatus string
+	if err := tx.QueryRow(ctx, `SELECT status FROM check_ins WHERE firm_id = $1 AND trust_case_id = $2 AND id = $3 FOR UPDATE`, firmID, caseID, checkInID).Scan(&currentStatus); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.CheckIn{}, ErrNotFound
+		}
+		return domain.CheckIn{}, err
+	}
+	if currentStatus == "completed" || currentStatus == "skipped" {
+		return domain.CheckIn{}, ErrCheckInClosed
+	}
+
+	var ci domain.CheckIn
+	if err := tx.QueryRow(ctx, `
+		UPDATE check_ins SET status = 'skipped', verification_nonce = NULL
+		WHERE firm_id = $1 AND trust_case_id = $2 AND id = $3
+		RETURNING id, firm_id, trust_case_id, vault_signer_id, due_at, completed_at, verification_signature, status, created_at
+	`, firmID, caseID, checkInID).Scan(
+		&ci.ID, &ci.FirmID, &ci.TrustCaseID, &ci.VaultSignerID, &ci.DueAt,
+		&ci.CompletedAt, &ci.VerificationSignature, &ci.Status, &ci.CreatedAt,
+	); err != nil {
+		return domain.CheckIn{}, err
+	}
+
+	if caseStatus == domain.CaseStatusCheckInDue {
+		var overdueLeft bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM check_ins WHERE firm_id = $1 AND trust_case_id = $2 AND status = 'overdue')`, firmID, caseID).Scan(&overdueLeft); err != nil {
+			return domain.CheckIn{}, err
+		}
+		if !overdueLeft {
+			if _, err := tx.Exec(ctx, `UPDATE trust_cases SET status = 'active', updated_at = now() WHERE firm_id = $1 AND id = $2`, firmID, caseID); err != nil {
+				return domain.CheckIn{}, err
+			}
+		}
+	}
+
+	meta, _ := json.Marshal(map[string]any{"check_in_id": ci.ID.String()})
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO audit_logs (firm_id, trust_case_id, actor_user_id, action, metadata)
+		VALUES ($1, $2, $3, 'checkin.skipped', $4)
+	`, firmID, caseID, actorUserID, meta); err != nil {
+		return domain.CheckIn{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return domain.CheckIn{}, err
+	}
+	return ci, nil
+}
+
+func (s *PostgresStore) SweepOverdueCheckIns(ctx context.Context, firmID *uuid.UUID, now time.Time) (domain.CheckInSweepResult, error) {
+	ts := now.UTC().Truncate(time.Second)
+	res := domain.CheckInSweepResult{CheckedAt: ts}
+
+	var firms []uuid.UUID
+	if firmID != nil {
+		firms = []uuid.UUID{*firmID}
+	} else {
+		rows, err := s.pool.Query(ctx, `SELECT id FROM firms`)
+		if err != nil {
+			return res, err
+		}
+		for rows.Next() {
+			var id uuid.UUID
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return res, err
+			}
+			firms = append(firms, id)
+		}
+		rows.Close()
+	}
+
+	for _, fid := range firms {
+		tx, err := s.pool.Begin(ctx)
+		if err != nil {
+			continue
+		}
+		rows, err := tx.Query(ctx, `
+			UPDATE check_ins ci
+			SET status = 'overdue'
+			FROM trust_cases tc
+			WHERE ci.trust_case_id = tc.id
+			  AND ci.firm_id = $1
+			  AND tc.firm_id = $1
+			  AND tc.status NOT IN ('archived', 'triggered')
+			  AND ci.status = 'pending'
+			  AND ci.due_at < $2
+			RETURNING ci.id, ci.trust_case_id, ci.due_at
+		`, fid, ts)
+		if err != nil {
+			_ = tx.Rollback(ctx)
+			continue
+		}
+		type hit struct {
+			id     uuid.UUID
+			caseID uuid.UUID
+			dueAt  time.Time
+		}
+		var hits []hit
+		caseSet := make(map[uuid.UUID]struct{})
+		for rows.Next() {
+			var h hit
+			if err := rows.Scan(&h.id, &h.caseID, &h.dueAt); err == nil {
+				hits = append(hits, h)
+				caseSet[h.caseID] = struct{}{}
+			}
+		}
+		rows.Close()
+
+		for _, h := range hits {
+			meta, _ := json.Marshal(map[string]any{
+				"check_in_id": h.id.String(),
+				"due_at":      h.dueAt.Format(time.RFC3339),
+			})
+			_, _ = tx.Exec(ctx, `
+				INSERT INTO audit_logs (firm_id, trust_case_id, action, metadata)
+				VALUES ($1, $2, 'checkin.overdue_detected', $3)
+			`, fid, h.caseID, meta)
+		}
+
+		flagged := 0
+		for cid := range caseSet {
+			tag, err := tx.Exec(ctx, `
+				UPDATE trust_cases SET status = 'check_in_due', updated_at = $3
+				WHERE firm_id = $1 AND id = $2 AND status = 'active'
+			`, fid, cid, ts)
+			if err == nil {
+				flagged += int(tag.RowsAffected())
+			}
+		}
+		if err := tx.Commit(ctx); err == nil {
+			res.MarkedOverdue += len(hits)
+			res.CasesFlaggedDue += flagged
+		}
+	}
+	return res, nil
+}
+
 func (s *PostgresStore) ListAuditLogs(ctx context.Context, firmID uuid.UUID, limit int) ([]domain.AuditLog, error) {
-	if limit <= 0 || limit > 200 {
+	return s.ListAuditLogsFiltered(ctx, firmID, nil, limit)
+}
+
+func (s *PostgresStore) ListAuditLogsFiltered(ctx context.Context, firmID uuid.UUID, caseID *uuid.UUID, limit int) ([]domain.AuditLog, error) {
+	if limit <= 0 || limit > 1000 {
 		limit = 50
 	}
-	rows, err := s.pool.Query(ctx, `
-		SELECT id, firm_id, trust_case_id, actor_user_id, action, ip_hash, metadata, created_at
-		FROM audit_logs
-		WHERE firm_id = $1
-		ORDER BY created_at DESC
-		LIMIT $2
-	`, firmID, limit)
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if caseID != nil {
+		var exists bool
+		if err := s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM trust_cases WHERE firm_id = $1 AND id = $2)`, firmID, *caseID).Scan(&exists); err != nil {
+			return nil, err
+		}
+		if !exists {
+			return nil, ErrNotFound
+		}
+		rows, err = s.pool.Query(ctx, `
+			SELECT id, firm_id, trust_case_id, actor_user_id, action, ip_hash, metadata, created_at
+			FROM audit_logs
+			WHERE firm_id = $1 AND trust_case_id = $2
+			ORDER BY created_at DESC
+			LIMIT $3
+		`, firmID, *caseID, limit)
+	} else {
+		rows, err = s.pool.Query(ctx, `
+			SELECT id, firm_id, trust_case_id, actor_user_id, action, ip_hash, metadata, created_at
+			FROM audit_logs
+			WHERE firm_id = $1
+			ORDER BY created_at DESC
+			LIMIT $2
+		`, firmID, limit)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1186,6 +1659,26 @@ func (s *PostgresStore) ListAuditLogs(ctx context.Context, firmID uuid.UUID, lim
 		out = append(out, l)
 	}
 	return out, rows.Err()
+}
+
+func (s *PostgresStore) UpdateFirmBilling(ctx context.Context, firmID uuid.UUID, subscriptionStatus string, stripeCustomerID *string) (domain.Firm, error) {
+	var f domain.Firm
+	err := s.pool.QueryRow(ctx, `
+		UPDATE firms
+		SET subscription_status = COALESCE(NULLIF($2, ''), subscription_status),
+		    stripe_customer_id = COALESCE(NULLIF($3, ''), stripe_customer_id),
+		    updated_at = now()
+		WHERE id = $1
+		RETURNING id, name, slug, brand_primary_color, logo_url, jurisdiction_state, subscription_status, stripe_customer_id, created_at, updated_at
+	`, firmID, subscriptionStatus, stripeCustomerID).Scan(
+		&f.ID, &f.Name, &f.Slug, &f.BrandPrimaryColor,
+		&f.LogoURL, &f.JurisdictionState, &f.SubscriptionStatus, &f.StripeCustomerID,
+		&f.CreatedAt, &f.UpdatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.Firm{}, ErrNotFound
+	}
+	return f, err
 }
 
 func (s *PostgresStore) AppendAuditLog(ctx context.Context, entry domain.AuditLog) (domain.AuditLog, error) {

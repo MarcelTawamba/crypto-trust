@@ -2,7 +2,12 @@ import type {
   AcceptInvitationResponse,
   AssetInventoryItem,
   AuditLog,
+  BillingSummaryResponse,
   CaseStatus,
+  CheckIn,
+  CheckInChallengeResponse,
+  CheckInSweepResult,
+  CheckoutSessionResponse,
   CreateAssetInventoryInput,
   CreateInvitationResponse,
   CreateTrustCaseInput,
@@ -14,6 +19,7 @@ import type {
   HealthResponse,
   InvitationPreview,
   InviteRole,
+  PortalSessionResponse,
   Role,
   SignerChallengeInput,
   SignerChallengeResponse,
@@ -22,6 +28,7 @@ import type {
   Vault,
   VaultBalanceResponse,
   VaultSigner,
+  VerifyCheckInResponse,
   VerifyDocumentResponse,
 } from '../types/domain';
 
@@ -258,6 +265,115 @@ export const api = {
       ctx,
     );
     return res.audit_logs;
+  },
+  async exportAuditLogs(
+    ctx: SandboxContext,
+    format: 'csv' | 'json',
+    caseId?: string,
+  ): Promise<{ filename: string; sha256: string }> {
+    const qs = new URLSearchParams({ format, limit: '500' });
+    if (caseId) qs.set('case_id', caseId);
+    const res = await fetch(`/api/v1/audit-logs/export?${qs.toString()}`, {
+      headers: {
+        'X-Sandbox-Firm': ctx.firmSlug,
+        'X-Sandbox-Role': ctx.role,
+      },
+    });
+    if (!res.ok) {
+      let code = 'export_failed';
+      let message = `Export failed (HTTP ${res.status})`;
+      try {
+        const j = (await res.json()) as Record<string, unknown>;
+        if (j.error) code = String(j.error);
+        if (j.message) message = String(j.message);
+      } catch {
+        // keep default message
+      }
+      throw new ApiError(res.status, code, message);
+    }
+    const sha256 = res.headers.get('X-Export-SHA256') ?? '';
+    const disposition = res.headers.get('Content-Disposition') ?? '';
+    const match = disposition.match(/filename="([^"]+)"/);
+    const filename = match ? match[1] : `crypto-trust-audit.${format}`;
+    const blob = await res.blob();
+
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    return { filename, sha256 };
+  },
+  scheduleCheckIn(
+    ctx: SandboxContext,
+    caseId: string,
+    vaultSignerId: string,
+    dueAt?: string,
+  ): Promise<CheckIn> {
+    return request<CheckIn>(
+      `/api/v1/trust-cases/${encodeURIComponent(caseId)}/check-ins`,
+      ctx,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          vault_signer_id: vaultSignerId,
+          ...(dueAt ? { due_at: dueAt } : {}),
+        }),
+      },
+    );
+  },
+  issueCheckInChallenge(
+    ctx: SandboxContext,
+    caseId: string,
+    checkInId: string,
+  ): Promise<CheckInChallengeResponse> {
+    return request<CheckInChallengeResponse>(
+      `/api/v1/trust-cases/${encodeURIComponent(caseId)}/check-ins/${encodeURIComponent(checkInId)}/challenge`,
+      ctx,
+      { method: 'POST' },
+    );
+  },
+  verifyCheckIn(
+    ctx: SandboxContext,
+    caseId: string,
+    checkInId: string,
+    signature: string,
+  ): Promise<VerifyCheckInResponse> {
+    return request<VerifyCheckInResponse>(
+      `/api/v1/trust-cases/${encodeURIComponent(caseId)}/check-ins/${encodeURIComponent(checkInId)}/verify`,
+      ctx,
+      { method: 'POST', body: JSON.stringify({ signature }) },
+    );
+  },
+  skipCheckIn(ctx: SandboxContext, caseId: string, checkInId: string): Promise<CheckIn> {
+    return request<CheckIn>(
+      `/api/v1/trust-cases/${encodeURIComponent(caseId)}/check-ins/${encodeURIComponent(checkInId)}/skip`,
+      ctx,
+      { method: 'POST' },
+    );
+  },
+  sweepOverdueCheckIns(ctx: SandboxContext): Promise<CheckInSweepResult> {
+    return request<CheckInSweepResult>('/api/v1/check-ins/sweep', ctx, { method: 'POST' });
+  },
+  getBillingSummary(ctx: SandboxContext): Promise<BillingSummaryResponse> {
+    return request<BillingSummaryResponse>('/api/v1/billing/summary', ctx);
+  },
+  createCheckoutSession(
+    ctx: SandboxContext,
+    plan: 'pay_as_you_go' | 'firm_pro',
+  ): Promise<CheckoutSessionResponse> {
+    return request<CheckoutSessionResponse>('/api/v1/billing/checkout-session', ctx, {
+      method: 'POST',
+      body: JSON.stringify({ plan }),
+    });
+  },
+  createBillingPortalSession(ctx: SandboxContext): Promise<PortalSessionResponse> {
+    return request<PortalSessionResponse>('/api/v1/billing/portal-session', ctx, {
+      method: 'POST',
+    });
   },
   testGuardrailScan(
     ctx: SandboxContext,

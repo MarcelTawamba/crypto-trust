@@ -9,11 +9,15 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/accounts"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/marceltawamba/crypto-trust/apps/api/internal/billing"
 	"github.com/marceltawamba/crypto-trust/apps/api/internal/store"
 )
 
@@ -741,5 +745,244 @@ func TestFailClosedWithoutSandboxMode(t *testing.T) {
 	r.ServeHTTP(rec, req)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("status = %d, want 401 when sandbox disabled without token", rec.Code)
+	}
+}
+
+func TestPhase5CheckInsSweepAuditExportBilling(t *testing.T) {
+	r := newTestRouter()
+	okonkwoID := "cccc1111-1111-4111-8111-000000000002"
+	vanceID := "cccc1111-1111-4111-8111-000000000001"
+	harborMercerID := "cccc2222-2222-4222-8222-000000000001"
+
+	doReq := func(method, path, body, firm, role string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, bytes.NewBufferString(body))
+		req.Header.Set("Content-Type", "application/json")
+		if firm != "" {
+			req.Header.Set("X-Sandbox-Firm", firm)
+		}
+		if role != "" {
+			req.Header.Set("X-Sandbox-Role", role)
+		}
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Create a fresh case on Apex, verify 3 real EIP-191 signers, deploy Safe.
+	key1, _ := crypto.GenerateKey()
+	key2, _ := crypto.GenerateKey()
+	key3, _ := crypto.GenerateKey()
+	wrongKey, _ := crypto.GenerateKey()
+	addr1 := crypto.PubkeyToAddress(key1.PublicKey).Hex()
+	addr2 := crypto.PubkeyToAddress(key2.PublicKey).Hex()
+	addr3 := crypto.PubkeyToAddress(key3.PublicKey).Hex()
+
+	cRec := doReq(http.MethodPost, "/api/v1/trust-cases", `{"trust_name":"Phase 5 CheckIn Trust","governing_state":"WY"}`, "apex-estate-counsel", "attorney")
+	if cRec.Code != http.StatusCreated {
+		t.Fatalf("create case = %d %s", cRec.Code, cRec.Body.String())
+	}
+	var created struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(cRec.Body.Bytes(), &created)
+
+	signerIDs := make([]string, 3)
+	roles := []string{"grantor_primary", "grantor_backup", "successor_trustee"}
+	addrs := []string{addr1, addr2, addr3}
+
+	for i := 0; i < 3; i++ {
+		chRec := doReq(http.MethodPost, "/api/v1/trust-cases/"+created.ID+"/signers/challenge",
+			`{"signer_role":"`+roles[i]+`","signer_type":"hardware_wallet","wallet_address":"`+addrs[i]+`","chain_id":84532}`,
+			"apex-estate-counsel", "attorney")
+		if chRec.Code != http.StatusCreated {
+			t.Fatalf("challenge %d = %d %s", i, chRec.Code, chRec.Body.String())
+		}
+		var ch struct {
+			Signer struct {
+				ID string `json:"id"`
+			} `json:"signer"`
+			ChallengeMessage string `json:"challenge_message"`
+		}
+		_ = json.Unmarshal(chRec.Body.Bytes(), &ch)
+		signerIDs[i] = ch.Signer.ID
+		k := key1
+		if i == 1 {
+			k = key2
+		} else if i == 2 {
+			k = key3
+		}
+		sigBytes, err := crypto.Sign(accounts.TextHash([]byte(ch.ChallengeMessage)), k)
+		if err != nil {
+			t.Fatalf("sign: %v", err)
+		}
+		sigBytes[64] += 27
+		vRec := doReq(http.MethodPost, "/api/v1/trust-cases/"+created.ID+"/signers/"+ch.Signer.ID+"/verify",
+			`{"signature":"0x`+hex.EncodeToString(sigBytes)+`"}`, "apex-estate-counsel", "attorney")
+		if vRec.Code != http.StatusOK {
+			t.Fatalf("verify signer %d = %d %s", i, vRec.Code, vRec.Body.String())
+		}
+	}
+
+	// Scheduling check-in BEFORE vault deployment fails closed (422 vault_not_verified).
+	preRec := doReq(http.MethodPost, "/api/v1/trust-cases/"+okonkwoID+"/check-ins",
+		`{"vault_signer_id":"eeee2222-2222-4222-8222-000000000001"}`, "apex-estate-counsel", "attorney")
+	if preRec.Code != http.StatusUnprocessableEntity || !strings.Contains(preRec.Body.String(), "vault_not_verified") {
+		t.Fatalf("unverified vault check-in = %d %s, want 422 vault_not_verified", preRec.Code, preRec.Body.String())
+	}
+
+	// Deploy vault on the fresh case.
+	depRec := doReq(http.MethodPost, "/api/v1/trust-cases/"+created.ID+"/vaults/deploy",
+		`{"chain_id":84532,"vault_address":"0x9999999999999999999999999999999999999999","safe_version":"1.4.1","deployment_tx_hash":"0x2222222222222222222222222222222222222222222222222222222222222222","threshold":2}`,
+		"apex-estate-counsel", "attorney")
+	if depRec.Code != http.StatusOK {
+		t.Fatalf("deploy = %d %s", depRec.Code, depRec.Body.String())
+	}
+
+	// 2. Schedule a past-due check-in and run sweep -> overdue + case check_in_due.
+	pastDue := time.Now().UTC().Add(-24 * time.Hour).Format(time.RFC3339)
+	ciRec := doReq(http.MethodPost, "/api/v1/trust-cases/"+created.ID+"/check-ins",
+		`{"vault_signer_id":"`+signerIDs[0]+`","due_at":"`+pastDue+`"}`, "apex-estate-counsel", "attorney")
+	if ciRec.Code != http.StatusCreated {
+		t.Fatalf("schedule check-in = %d %s", ciRec.Code, ciRec.Body.String())
+	}
+	var ci struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(ciRec.Body.Bytes(), &ci)
+
+	// Sweep scoped to Harbor MUST NOT touch Apex's check-in.
+	swHarbor := doReq(http.MethodPost, "/api/v1/check-ins/sweep", "", "harbor-trust-fiduciary", "attorney")
+	if swHarbor.Code != http.StatusOK || !strings.Contains(swHarbor.Body.String(), `"marked_overdue":0`) {
+		t.Fatalf("harbor sweep leaked = %d %s", swHarbor.Code, swHarbor.Body.String())
+	}
+	// Sweep scoped to Apex marks it overdue and flags case check_in_due.
+	swApex := doReq(http.MethodPost, "/api/v1/check-ins/sweep", "", "apex-estate-counsel", "attorney")
+	if swApex.Code != http.StatusOK || !strings.Contains(swApex.Body.String(), `"marked_overdue":1`) || !strings.Contains(swApex.Body.String(), `"cases_flagged_due":1`) {
+		t.Fatalf("apex sweep = %d %s", swApex.Code, swApex.Body.String())
+	}
+
+	// 3. Challenge check-in -> wrong key rejected (422) -> real key completes & restores active.
+	chRec := doReq(http.MethodPost, "/api/v1/trust-cases/"+created.ID+"/check-ins/"+ci.ID+"/challenge", "", "apex-estate-counsel", "client")
+	if chRec.Code != http.StatusOK {
+		t.Fatalf("checkin challenge = %d %s", chRec.Code, chRec.Body.String())
+	}
+	var ciCh struct {
+		ChallengeMessage string `json:"challenge_message"`
+	}
+	_ = json.Unmarshal(chRec.Body.Bytes(), &ciCh)
+
+	badSig, _ := crypto.Sign(accounts.TextHash([]byte(ciCh.ChallengeMessage)), wrongKey)
+	badSig[64] += 27
+	badRec := doReq(http.MethodPost, "/api/v1/trust-cases/"+created.ID+"/check-ins/"+ci.ID+"/verify",
+		`{"signature":"0x`+hex.EncodeToString(badSig)+`"}`, "apex-estate-counsel", "client")
+	if badRec.Code != http.StatusUnprocessableEntity || !strings.Contains(badRec.Body.String(), "signature_mismatch") {
+		t.Fatalf("wrong key verify = %d %s, want 422 signature_mismatch", badRec.Code, badRec.Body.String())
+	}
+
+	goodSig, _ := crypto.Sign(accounts.TextHash([]byte(ciCh.ChallengeMessage)), key1)
+	goodSig[64] += 27
+	okRec := doReq(http.MethodPost, "/api/v1/trust-cases/"+created.ID+"/check-ins/"+ci.ID+"/verify",
+		`{"signature":"0x`+hex.EncodeToString(goodSig)+`"}`, "apex-estate-counsel", "client")
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("valid checkin verify = %d %s", okRec.Code, okRec.Body.String())
+	}
+	var verCI struct {
+		CaseStatus  string `json:"case_status"`
+		NextCheckIn *struct {
+			ID     string `json:"id"`
+			Status string `json:"status"`
+		} `json:"next_check_in"`
+	}
+	_ = json.Unmarshal(okRec.Body.Bytes(), &verCI)
+	if verCI.CaseStatus != "active" || verCI.NextCheckIn == nil || verCI.NextCheckIn.Status != "pending" {
+		t.Fatalf("unexpected verify response: %s", okRec.Body.String())
+	}
+
+	// 4. Audit CSV & JSON export + RBAC + cross-tenant 404 + formula neutralization.
+	if got := sanitizeCSVCell("=SUM(A1:A2)"); got != "'=SUM(A1:A2)" {
+		t.Fatalf("formula sanitization failed: %q", got)
+	}
+	if rec := doReq(http.MethodGet, "/api/v1/audit-logs/export?format=csv", "", "apex-estate-counsel", "client"); rec.Code != http.StatusForbidden {
+		t.Fatalf("client audit export = %d, want 403", rec.Code)
+	}
+	if rec := doReq(http.MethodGet, "/api/v1/audit-logs/export?format=csv&case_id="+harborMercerID, "", "apex-estate-counsel", "attorney"); rec.Code != http.StatusNotFound {
+		t.Fatalf("cross-tenant audit export = %d, want 404", rec.Code)
+	}
+
+	for _, fmtName := range []string{"csv", "json"} {
+		exRec := doReq(http.MethodGet, "/api/v1/audit-logs/export?format="+fmtName+"&case_id="+vanceID, "", "apex-estate-counsel", "attorney")
+		if exRec.Code != http.StatusOK {
+			t.Fatalf("export %s = %d %s", fmtName, exRec.Code, exRec.Body.String())
+		}
+		sum := sha256.Sum256(exRec.Body.Bytes())
+		if got := exRec.Header().Get("X-Export-SHA256"); got != hex.EncodeToString(sum[:]) {
+			t.Fatalf("export %s sha256 mismatch: header=%s body=%s", fmtName, got, hex.EncodeToString(sum[:]))
+		}
+	}
+
+	// 5. Stripe billing summary, role guard, beta feature-flag 409, webhook 503.
+	bSum := doReq(http.MethodGet, "/api/v1/billing/summary", "", "apex-estate-counsel", "attorney")
+	if bSum.Code != http.StatusOK || !strings.Contains(bSum.Body.String(), `"billing_enabled":false`) {
+		t.Fatalf("billing summary = %d %s", bSum.Code, bSum.Body.String())
+	}
+	if rec := doReq(http.MethodPost, "/api/v1/billing/checkout-session", `{"plan":"firm_pro"}`, "apex-estate-counsel", "attorney"); rec.Code != http.StatusForbidden {
+		t.Fatalf("attorney checkout = %d, want 403", rec.Code)
+	}
+	if rec := doReq(http.MethodPost, "/api/v1/billing/checkout-session", `{"plan":"firm_pro"}`, "apex-estate-counsel", "firm_admin"); rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "billing_disabled") {
+		t.Fatalf("admin checkout beta = %d %s, want 409 billing_disabled", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(http.MethodPost, "/api/v1/billing/webhook", `{}`, "", ""); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("unconfigured webhook = %d, want 503", rec.Code)
+	}
+
+	// With webhook secret enabled, forged signature fails with 400.
+	rHook := NewRouter(Config{
+		Store:       store.NewMemorySandboxStore(),
+		Billing:     billing.NewService(billing.Config{Enabled: true, WebhookSecret: "whsec_test"}),
+		Logger:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+		SandboxMode: true,
+	})
+	whReq := httptest.NewRequest(http.MethodPost, "/api/v1/billing/webhook", bytes.NewBufferString(`{"id":"evt_1","type":"checkout.session.completed"}`))
+	whReq.Header.Set("Stripe-Signature", "t=123,v1=bad")
+	whRec := httptest.NewRecorder()
+	rHook.ServeHTTP(whRec, whReq)
+	if whRec.Code != http.StatusBadRequest {
+		t.Fatalf("forged webhook = %d, want 400", whRec.Code)
+	}
+}
+
+func TestSPACacheControlHeaders(t *testing.T) {
+	dir := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(dir, "assets"), 0o755)
+	_ = os.WriteFile(filepath.Join(dir, "index.html"), []byte("<!doctype html><html><body>ok</body></html>"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "assets", "app-abc123.js"), []byte("console.log('ok')"), 0o644)
+
+	r := NewRouter(Config{
+		Store:       store.NewMemorySandboxStore(),
+		StaticDir:   dir,
+		Logger:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+		SandboxMode: true,
+	})
+
+	for _, path := range []string{"/", "/invite/some-token"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s status = %d, want 200", path, rec.Code)
+		}
+		if cc := rec.Header().Get("Cache-Control"); cc != "no-cache, no-store, must-revalidate" {
+			t.Fatalf("%s Cache-Control = %q", path, cc)
+		}
+	}
+
+	assetReq := httptest.NewRequest(http.MethodGet, "/assets/app-abc123.js", nil)
+	assetRec := httptest.NewRecorder()
+	r.ServeHTTP(assetRec, assetReq)
+	if assetRec.Code != http.StatusOK {
+		t.Fatalf("asset status = %d, want 200", assetRec.Code)
+	}
+	if cc := assetRec.Header().Get("Cache-Control"); cc != "public, max-age=31536000, immutable" {
+		t.Fatalf("asset Cache-Control = %q", cc)
 	}
 }

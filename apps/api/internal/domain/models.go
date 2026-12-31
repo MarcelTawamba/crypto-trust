@@ -150,6 +150,7 @@ type Firm struct {
 	LogoURL            *string   `json:"logo_url"`
 	JurisdictionState  *string   `json:"jurisdiction_state"`
 	SubscriptionStatus string    `json:"subscription_status"`
+	StripeCustomerID   *string   `json:"-"`
 	CreatedAt          time.Time `json:"created_at"`
 	UpdatedAt          time.Time `json:"updated_at"`
 }
@@ -373,6 +374,71 @@ type CheckIn struct {
 	VerificationSignature *string    `json:"verification_signature,omitempty"`
 	Status                string     `json:"status"`
 	CreatedAt             time.Time  `json:"created_at"`
+}
+
+type ScheduleCheckInInput struct {
+	VaultSignerID uuid.UUID  `json:"vault_signer_id"`
+	DueAt         *time.Time `json:"due_at,omitempty"`
+}
+
+type CheckInChallengeResponse struct {
+	CheckIn             CheckIn   `json:"check_in"`
+	ChallengeMessage    string    `json:"challenge_message"`
+	Nonce               string    `json:"nonce"`
+	ExpiresAt           time.Time `json:"expires_at"`
+	SignerWalletAddress string    `json:"signer_wallet_address"`
+	SignerRole          string    `json:"signer_role"`
+}
+
+type VerifyCheckInInput struct {
+	Signature string `json:"signature"`
+}
+
+type VerifyCheckInResponse struct {
+	CheckIn     CheckIn  `json:"check_in"`
+	NextCheckIn *CheckIn `json:"next_check_in,omitempty"`
+	CaseStatus  string   `json:"case_status"`
+}
+
+type CheckInSweepResult struct {
+	CheckedAt       time.Time `json:"checked_at"`
+	MarkedOverdue   int       `json:"marked_overdue"`
+	CasesFlaggedDue int       `json:"cases_flagged_due"`
+}
+
+type BillingPlan struct {
+	ID                 string `json:"id"`
+	Name               string `json:"name"`
+	MonthlyCents       int    `json:"monthly_cents"`
+	PerCaseCents       int    `json:"per_case_cents"`
+	EstimatedTotalCents int   `json:"estimated_total_cents"`
+	Description        string `json:"description"`
+	Recommended        bool   `json:"recommended"`
+}
+
+type BillingSummaryResponse struct {
+	FirmID             uuid.UUID     `json:"firm_id"`
+	FirmName           string        `json:"firm_name"`
+	BillingEnabled     bool          `json:"billing_enabled"`
+	Mode               string        `json:"mode"`
+	SubscriptionStatus string        `json:"subscription_status"`
+	HasStripeCustomer  bool          `json:"has_stripe_customer"`
+	ActiveBillableCases int          `json:"active_billable_cases"`
+	Plans              []BillingPlan `json:"plans"`
+}
+
+type CreateCheckoutSessionInput struct {
+	Plan string `json:"plan"`
+}
+
+type CheckoutSessionResponse struct {
+	CheckoutURL string `json:"checkout_url"`
+	SessionID   string `json:"session_id"`
+	Plan        string `json:"plan"`
+}
+
+type PortalSessionResponse struct {
+	PortalURL string `json:"portal_url"`
 }
 
 type AuditLog struct {

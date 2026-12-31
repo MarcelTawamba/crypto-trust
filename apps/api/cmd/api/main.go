@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/marceltawamba/crypto-trust/apps/api/internal/billing"
 	"github.com/marceltawamba/crypto-trust/apps/api/internal/docstore"
 	"github.com/marceltawamba/crypto-trust/apps/api/internal/ethrpc"
 	"github.com/marceltawamba/crypto-trust/apps/api/internal/httpapi"
@@ -84,14 +85,66 @@ func main() {
 		logger.Info("docstore_initialized", "mode", "memory")
 	}
 
+	billingEnabled := strings.EqualFold(os.Getenv("BILLING_ENABLED"), "true")
+	billingSvc := billing.NewService(billing.Config{
+		Enabled:               billingEnabled,
+		SecretKey:             strings.TrimSpace(os.Getenv("STRIPE_SECRET_KEY")),
+		WebhookSecret:         strings.TrimSpace(os.Getenv("STRIPE_WEBHOOK_SECRET")),
+		PaygCasePriceID:       strings.TrimSpace(os.Getenv("STRIPE_PAYG_CASE_PRICE_ID")),
+		FirmProMonthlyPriceID: strings.TrimSpace(os.Getenv("STRIPE_FIRM_PRO_MONTHLY_PRICE_ID")),
+		FirmProCasePriceID:    strings.TrimSpace(os.Getenv("STRIPE_FIRM_PRO_CASE_PRICE_ID")),
+		SuccessURL:            strings.TrimSpace(os.Getenv("STRIPE_SUCCESS_URL")),
+		CancelURL:             strings.TrimSpace(os.Getenv("STRIPE_CANCEL_URL")),
+		PortalReturnURL:       strings.TrimSpace(os.Getenv("STRIPE_PORTAL_RETURN_URL")),
+	})
+	logger.Info("billing_initialized", "enabled", billingSvc.Enabled(), "mode", billingSvc.Mode())
+
+	staticDir := strings.TrimSpace(os.Getenv("STATIC_DIR"))
+	if staticDir != "" {
+		logger.Info("static_spa_enabled", "dir", staticDir)
+	}
+
 	router := httpapi.NewRouter(httpapi.Config{
 		Store:              dataStore,
 		BlobStore:          blobStore,
 		BalanceReader:      balanceReader,
+		Billing:            billingSvc,
+		StaticDir:          staticDir,
 		Logger:             logger,
 		SandboxMode:        sandboxMode,
 		AllowedCORSOrigins: origins,
 	})
+
+	sweepInterval := time.Hour
+	if rawInterval := strings.TrimSpace(os.Getenv("CHECKIN_SWEEP_INTERVAL")); rawInterval != "" {
+		if parsed, err := time.ParseDuration(rawInterval); err == nil && parsed > 0 {
+			sweepInterval = parsed
+		}
+	}
+	sweepCtx, sweepCancel := context.WithCancel(context.Background())
+	defer sweepCancel()
+	go func() {
+		ticker := time.NewTicker(sweepInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-sweepCtx.Done():
+				return
+			case <-ticker.C:
+				res, err := dataStore.SweepOverdueCheckIns(sweepCtx, nil, time.Now().UTC())
+				if err != nil {
+					logger.Warn("checkin_sweep_failed", "error", err.Error())
+					continue
+				}
+				if res.MarkedOverdue > 0 || res.CasesFlaggedDue > 0 {
+					logger.Info("checkin_sweep_completed",
+						"marked_overdue", res.MarkedOverdue,
+						"cases_flagged_due", res.CasesFlaggedDue,
+					)
+				}
+			}
+		}
+	}()
 
 	srv := &http.Server{
 		Addr:              ":" + port,
@@ -114,6 +167,7 @@ func main() {
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	<-stop
 
+	sweepCancel()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(shutdownCtx)

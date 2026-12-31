@@ -9,6 +9,7 @@ require (
 	github.com/go-pdf/fpdf v0.9.0
 	github.com/google/uuid v1.6.0
 	github.com/jackc/pgx/v5 v5.7.2
+	github.com/stripe/stripe-go/v81 v81.4.0
 	github.com/tyler-smith/go-bip39 v1.1.0
 )
 

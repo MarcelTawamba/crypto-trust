@@ -276,3 +276,55 @@ export interface VaultBalanceResponse {
   checked_at: string;
   rpc_error?: string;
 }
+
+export interface CheckInChallengeResponse {
+  check_in: CheckIn;
+  challenge_message: string;
+  nonce: string;
+  expires_at: string;
+  signer_wallet_address: string;
+  signer_role: SignerRole;
+}
+
+export interface VerifyCheckInResponse {
+  check_in: CheckIn;
+  next_check_in?: CheckIn;
+  case_status: CaseStatus;
+}
+
+export interface CheckInSweepResult {
+  checked_at: string;
+  marked_overdue: number;
+  cases_flagged_due: number;
+}
+
+export interface BillingPlan {
+  id: 'pay_as_you_go' | 'firm_pro';
+  name: string;
+  monthly_cents: number;
+  per_case_cents: number;
+  estimated_total_cents: number;
+  description: string;
+  recommended: boolean;
+}
+
+export interface BillingSummaryResponse {
+  firm_id: string;
+  firm_name: string;
+  billing_enabled: boolean;
+  mode: 'beta_pilot' | 'stripe_test' | 'stripe_live';
+  subscription_status: 'trialing' | 'active' | 'past_due' | 'canceled';
+  has_stripe_customer: boolean;
+  active_billable_cases: number;
+  plans: BillingPlan[];
+}
+
+export interface CheckoutSessionResponse {
+  checkout_url: string;
+  session_id: string;
+  plan: string;
+}
+
+export interface PortalSessionResponse {
+  portal_url: string;
+}

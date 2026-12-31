@@ -7,6 +7,9 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"fmt"
+	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/marceltawamba/crypto-trust/apps/api/internal/domain"
@@ -27,7 +30,27 @@ var (
 	ErrSignersRequired        = errors.New("at least one signer must be registered before moving to vault_pending")
 	ErrDuplicateSignerAddress = errors.New("wallet address is already assigned to another signer role in this vault")
 	ErrInvalidAddress         = errors.New("invalid Ethereum address")
+	ErrCheckInClosed          = errors.New("check-in is already completed or skipped")
 )
+
+// EncodeCheckInNonce packs a 128-bit nonce and RFC3339 expiry into the existing
+// check_ins.verification_nonce column so TTL works identically without a migration.
+func EncodeCheckInNonce(nonce string, expiresAt time.Time) string {
+	return fmt.Sprintf("%s|%s", nonce, expiresAt.UTC().Format(time.RFC3339))
+}
+
+// DecodeCheckInNonce unpacks a nonce and expiry encoded by EncodeCheckInNonce.
+func DecodeCheckInNonce(raw string) (string, time.Time, error) {
+	parts := strings.SplitN(strings.TrimSpace(raw), "|", 2)
+	if len(parts) != 2 || parts[0] == "" {
+		return "", time.Time{}, ErrChallengeMissing
+	}
+	exp, err := time.Parse(time.RFC3339, parts[1])
+	if err != nil {
+		return "", time.Time{}, ErrChallengeMissing
+	}
+	return parts[0], exp.UTC(), nil
+}
 
 // GenerateInviteToken creates a 256-bit cryptographically random URL-safe token
 // alongside its SHA-256 hex digest (only the hash is persisted).
@@ -78,6 +101,13 @@ type Store interface {
 	CreateDocumentRecord(ctx context.Context, firmID, caseID, actorUserID uuid.UUID, docType, storagePath, sha256Hash string) (domain.Document, error)
 	GetDocumentByID(ctx context.Context, firmID, caseID, docID uuid.UUID) (domain.Document, error)
 	UpdateDocumentHash(ctx context.Context, firmID, caseID, docID uuid.UUID, sha256Hash string) error
+	ScheduleCheckIn(ctx context.Context, firmID, caseID, actorUserID uuid.UUID, input domain.ScheduleCheckInInput) (domain.CheckIn, error)
+	IssueCheckInChallenge(ctx context.Context, firmID, caseID, checkInID, actorUserID uuid.UUID) (domain.CheckInChallengeResponse, error)
+	VerifyCheckInSignature(ctx context.Context, firmID, caseID, checkInID, actorUserID uuid.UUID, signature string) (domain.VerifyCheckInResponse, error)
+	SkipCheckIn(ctx context.Context, firmID, caseID, checkInID, actorUserID uuid.UUID) (domain.CheckIn, error)
+	SweepOverdueCheckIns(ctx context.Context, firmID *uuid.UUID, now time.Time) (domain.CheckInSweepResult, error)
 	ListAuditLogs(ctx context.Context, firmID uuid.UUID, limit int) ([]domain.AuditLog, error)
+	ListAuditLogsFiltered(ctx context.Context, firmID uuid.UUID, caseID *uuid.UUID, limit int) ([]domain.AuditLog, error)
 	AppendAuditLog(ctx context.Context, entry domain.AuditLog) (domain.AuditLog, error)
+	UpdateFirmBilling(ctx context.Context, firmID uuid.UUID, subscriptionStatus string, stripeCustomerID *string) (domain.Firm, error)
 }
