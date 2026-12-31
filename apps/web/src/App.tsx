@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { ApiError, api } from './lib/api';
 import type {
+  AcceptInvitationResponse,
   AuditLog,
   CreateTrustCaseInput,
   Firm,
@@ -25,10 +26,19 @@ import { TrustCaseDrawer } from './components/TrustCaseDrawer';
 import { NewTrustCaseModal } from './components/NewTrustCaseModal';
 import { GuardrailLab } from './components/GuardrailLab';
 import { ArchitectureView } from './components/ArchitectureView';
+import { InviteAcceptView } from './components/InviteAcceptView';
 
 type Tab = 'cases' | 'guardrails' | 'audit' | 'architecture';
 
+function extractInviteToken(pathname: string): string | null {
+  const m = pathname.match(/^\/invite\/([^/]+)\/?$/);
+  return m ? decodeURIComponent(m[1]) : null;
+}
+
 export default function App() {
+  const [inviteToken, setInviteToken] = useState<string | null>(() =>
+    extractInviteToken(window.location.pathname),
+  );
   const [tab, setTab] = useState<Tab>('cases');
   const [firms, setFirms] = useState<Firm[]>([]);
   const [firmSlug, setFirmSlug] = useState('apex-estate-counsel');
@@ -51,13 +61,36 @@ export default function App() {
     [firms, firmSlug],
   );
 
+  // Sync browser back/forward navigation with /invite/:token route.
+  useEffect(() => {
+    const onPop = () => setInviteToken(extractInviteToken(window.location.pathname));
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
+  }, []);
+
+  const navigateToInvite = (token: string) => {
+    window.history.pushState({}, '', `/invite/${encodeURIComponent(token)}`);
+    setInviteToken(token);
+  };
+
+  const exitInvite = (accepted?: AcceptInvitationResponse) => {
+    window.history.pushState({}, '', '/');
+    setInviteToken(null);
+    if (accepted) {
+      setFirmSlug(accepted.firm_slug);
+      setRole(accepted.role);
+    }
+  };
+
   // Apply white-label firm accent color via CSS custom property.
   useEffect(() => {
+    if (inviteToken) return;
     const color = currentFirm?.brand_primary_color ?? '#0f766e';
     document.documentElement.style.setProperty('--firm-primary', color);
-  }, [currentFirm]);
+  }, [currentFirm, inviteToken]);
 
   const loadWorkspace = useCallback(async () => {
+    if (inviteToken) return;
     setLoading(true);
     setError(null);
     try {
@@ -85,7 +118,7 @@ export default function App() {
     } finally {
       setLoading(false);
     }
-  }, [ctx, role]);
+  }, [ctx, role, inviteToken]);
 
   useEffect(() => {
     void loadWorkspace();
@@ -104,6 +137,14 @@ export default function App() {
     }
   };
 
+  const refreshCase = async (caseId: string) => {
+    const [detail] = await Promise.all([
+      api.getTrustCaseDetail(ctx, caseId),
+      loadWorkspace(),
+    ]);
+    setSelectedDetail(detail);
+  };
+
   const handleCreateCase = async (input: CreateTrustCaseInput) => {
     await api.createTrustCase(ctx, input);
     await loadWorkspace();
@@ -119,6 +160,10 @@ export default function App() {
         c.status.toLowerCase().includes(q),
     );
   }, [cases, search]);
+
+  if (inviteToken) {
+    return <InviteAcceptView token={inviteToken} onExit={exitInvite} />;
+  }
 
   const activeCount = cases.filter((c) => c.status === 'active').length;
   const verifiedVaultCount = cases.filter((c) => c.verified_signers >= 3 && !!c.vault_address).length;
@@ -256,7 +301,6 @@ export default function App() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {/* Mobile tab switcher */}
             <div className="flex gap-1 lg:hidden">
               {navItems.map((item) => (
                 <button
@@ -294,7 +338,6 @@ export default function App() {
 
           {tab === 'cases' && (
             <>
-              {/* KPI Strip */}
               <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
                 <div className="rounded-2xl border border-slate-200 bg-white p-4">
                   <div className="text-xs font-medium text-slate-500">Firm Trust Cases</div>
@@ -322,7 +365,6 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Trust Cases Table */}
               <section className="rounded-2xl border border-slate-200 bg-white overflow-hidden">
                 <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-5 py-3.5">
                   <h2 className="text-sm font-semibold text-slate-900">Tenant-Scoped Trust Cases</h2>
@@ -465,12 +507,15 @@ export default function App() {
       </div>
 
       <TrustCaseDrawer
+        ctx={ctx}
         detail={selectedDetail}
         loading={drawerLoading}
         onClose={() => {
           setSelectedDetail(null);
           setDrawerLoading(false);
         }}
+        onRefresh={refreshCase}
+        onPreviewInvite={navigateToInvite}
       />
       <NewTrustCaseModal
         open={newModalOpen}

@@ -1,11 +1,20 @@
 import type {
+  AcceptInvitationResponse,
+  AssetInventoryItem,
   AuditLog,
+  CaseStatus,
+  CreateAssetInventoryInput,
+  CreateInvitationResponse,
   CreateTrustCaseInput,
+  EncryptedEnvelope,
   Firm,
   HealthResponse,
+  InvitationPreview,
+  InviteRole,
   Role,
   TrustCase,
   TrustCaseDetail,
+  VaultSigner,
 } from '../types/domain';
 
 export interface SandboxContext {
@@ -28,7 +37,7 @@ export class ApiError extends Error {
 
 async function request<T>(
   path: string,
-  ctx: SandboxContext,
+  ctx: SandboxContext | null,
   init?: RequestInit,
 ): Promise<T> {
   const headers = new Headers(init?.headers);
@@ -36,10 +45,15 @@ async function request<T>(
   if (init?.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
-  headers.set('X-Sandbox-Firm', ctx.firmSlug);
-  headers.set('X-Sandbox-Role', ctx.role);
+  if (ctx) {
+    headers.set('X-Sandbox-Firm', ctx.firmSlug);
+    headers.set('X-Sandbox-Role', ctx.role);
+  }
 
   const res = await fetch(path, { ...init, headers });
+  if (res.status === 204) {
+    return undefined as unknown as T;
+  }
   const text = await res.text();
   let json: Record<string, unknown> = {};
   if (text) {
@@ -78,6 +92,64 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(input),
     });
+  },
+  updateCaseStatus(ctx: SandboxContext, caseId: string, status: CaseStatus): Promise<TrustCase> {
+    return request<TrustCase>(`/api/v1/trust-cases/${encodeURIComponent(caseId)}/status`, ctx, {
+      method: 'PATCH',
+      body: JSON.stringify({ status }),
+    });
+  },
+  createInvitation(
+    ctx: SandboxContext,
+    caseId: string,
+    email: string,
+    role: InviteRole,
+  ): Promise<CreateInvitationResponse> {
+    return request<CreateInvitationResponse>(
+      `/api/v1/trust-cases/${encodeURIComponent(caseId)}/invitations`,
+      ctx,
+      { method: 'POST', body: JSON.stringify({ email, role }) },
+    );
+  },
+  getInvitationPreview(token: string): Promise<InvitationPreview> {
+    return request<InvitationPreview>(`/api/v1/invitations/${encodeURIComponent(token)}`, null);
+  },
+  acceptInvitation(token: string, fullName: string): Promise<AcceptInvitationResponse> {
+    return request<AcceptInvitationResponse>(
+      `/api/v1/invitations/${encodeURIComponent(token)}/accept`,
+      null,
+      { method: 'POST', body: JSON.stringify({ full_name: fullName }) },
+    );
+  },
+  addAssetInventory(
+    ctx: SandboxContext,
+    caseId: string,
+    input: CreateAssetInventoryInput,
+  ): Promise<AssetInventoryItem> {
+    return request<AssetInventoryItem>(
+      `/api/v1/trust-cases/${encodeURIComponent(caseId)}/assets`,
+      ctx,
+      { method: 'POST', body: JSON.stringify(input) },
+    );
+  },
+  deleteAssetInventory(ctx: SandboxContext, caseId: string, assetId: string): Promise<void> {
+    return request<void>(
+      `/api/v1/trust-cases/${encodeURIComponent(caseId)}/assets/${encodeURIComponent(assetId)}`,
+      ctx,
+      { method: 'DELETE' },
+    );
+  },
+  updateSignerEncryptedHint(
+    ctx: SandboxContext,
+    caseId: string,
+    signerId: string,
+    encryptedLocationHint: EncryptedEnvelope,
+  ): Promise<VaultSigner> {
+    return request<VaultSigner>(
+      `/api/v1/trust-cases/${encodeURIComponent(caseId)}/signers/${encodeURIComponent(signerId)}/encrypted-hint`,
+      ctx,
+      { method: 'PUT', body: JSON.stringify({ encrypted_location_hint: encryptedLocationHint }) },
+    );
   },
   async listAuditLogs(ctx: SandboxContext, limit = 50): Promise<AuditLog[]> {
     const res = await request<{ audit_logs: AuditLog[] }>(

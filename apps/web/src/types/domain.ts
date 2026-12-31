@@ -3,6 +3,7 @@
 // or plaintext physical wallet storage locations.
 
 export type Role = 'firm_admin' | 'attorney' | 'client' | 'successor' | 'advisor';
+export type InviteRole = 'client' | 'successor' | 'advisor';
 
 export type KeyTopology =
   | 'grantor_majority_2_of_3'
@@ -17,6 +18,16 @@ export type CaseStatus =
   | 'check_in_due'
   | 'triggered'
   | 'archived';
+
+export const ALLOWED_STATUS_TRANSITIONS: Record<CaseStatus, CaseStatus[]> = {
+  draft: ['onboarding', 'archived'],
+  onboarding: ['vault_pending', 'archived'],
+  vault_pending: ['active', 'onboarding', 'archived'],
+  active: ['check_in_due', 'triggered', 'archived'],
+  check_in_due: ['active', 'triggered', 'archived'],
+  triggered: ['archived'],
+  archived: [],
+};
 
 export interface EncryptedEnvelope {
   v: number;
@@ -57,6 +68,43 @@ export interface TrustCase {
   next_check_in_at?: string;
   created_at: string;
   updated_at: string;
+}
+
+export interface CaseInvitation {
+  id: string;
+  firm_id: string;
+  trust_case_id: string;
+  invited_by_user_id: string | null;
+  email: string;
+  role: InviteRole;
+  expires_at: string;
+  accepted_at: string | null;
+  created_at: string;
+}
+
+export interface InvitationPreview {
+  firm_name: string;
+  firm_slug: string;
+  brand_primary_color: string;
+  trust_name: string;
+  governing_state: string;
+  role: InviteRole;
+  email: string;
+  expires_at: string;
+  accepted_at: string | null;
+}
+
+export interface CreateInvitationResponse {
+  invitation: CaseInvitation;
+  invite_token: string;
+  invite_url: string;
+}
+
+export interface AcceptInvitationResponse {
+  invitation: CaseInvitation;
+  trust_case_id: string;
+  firm_slug: string;
+  role: InviteRole;
 }
 
 export interface Vault {
@@ -104,6 +152,14 @@ export interface AssetInventoryItem {
   updated_at: string;
 }
 
+export interface CreateAssetInventoryInput {
+  asset_category: 'exchange_account' | 'hardware_wallet' | 'software_wallet' | 'other';
+  institution_or_label: string;
+  public_identifier?: string;
+  network_hint?: string;
+  encrypted_notes?: EncryptedEnvelope | null;
+}
+
 export interface DocumentRecord {
   id: string;
   firm_id: string;
@@ -140,6 +196,7 @@ export interface AuditLog {
 
 export interface TrustCaseDetail {
   trust_case: TrustCase;
+  invitations: CaseInvitation[];
   vaults: Vault[];
   signers: VaultSigner[];
   asset_inventory: AssetInventoryItem[];

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Crypto Trust B2B2C API
-  version: 0.1.0
+  version: 0.2.0
   description: >
     Zero-custody workflow API bridging legal estate trusts with non-custodial
     2-of-3 multi-sig vaults. All mutating JSON requests are screened by the
@@ -17,58 +17,58 @@ paths:
       responses:
         "200":
           description: Service healthy
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [status, mode, zero_custody_guardrail]
-                properties:
-                  status: { type: string, example: ok }
-                  mode: { type: string, enum: [sandbox, postgres] }
-                  zero_custody_guardrail: { type: string, example: active }
+  /api/v1/invitations/{token}:
+    get:
+      summary: Public preview of a magic-link trust case invitation
+      operationId: getInvitationPreview
+      parameters:
+        - name: token
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Invitation preview }
+        "404": { description: Unknown token }
+  /api/v1/invitations/{token}/accept:
+    post:
+      summary: Accept a single-use magic-link invitation
+      operationId: acceptInvitation
+      parameters:
+        - name: token
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [full_name]
+              properties:
+                full_name: { type: string, minLength: 2, maxLength: 120 }
+      responses:
+        "200": { description: Invitation accepted }
+        "404": { description: Unknown token }
+        "410": { description: Expired or already accepted }
   /api/v1/firms:
     get:
-      summary: List accessible firms (sandbox switcher lists demo firms; prod returns current firm)
+      summary: List accessible firms
       operationId: listFirms
       responses:
-        "200":
-          description: Firm list
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [firms]
-                properties:
-                  firms:
-                    type: array
-                    items: { $ref: "#/components/schemas/Firm" }
+        "200": { description: Firm list }
   /api/v1/firms/current:
     get:
       summary: Get current authenticated firm branding and metadata
       operationId: getCurrentFirm
       responses:
-        "200":
-          description: Current firm
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/Firm"
+        "200": { description: Current firm }
   /api/v1/trust-cases:
     get:
       summary: List trust cases scoped to the authenticated firm
       operationId: listTrustCases
       responses:
-        "200":
-          description: Trust cases
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [trust_cases]
-                properties:
-                  trust_cases:
-                    type: array
-                    items: { $ref: "#/components/schemas/TrustCase" }
+        "200": { description: Trust cases }
     post:
       summary: Create a new trust case (attorney or firm_admin)
       operationId: createTrustCase
@@ -76,19 +76,11 @@ paths:
         required: true
         content:
           application/json:
-            schema:
-              $ref: "#/components/schemas/CreateTrustCaseInput"
+            schema: { $ref: "#/components/schemas/CreateTrustCaseInput" }
       responses:
-        "201":
-          description: Created trust case
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/TrustCase"
-        "403":
-          description: Insufficient role permissions
-        "422":
-          description: Validation error or forbidden secret material detected
+        "201": { description: Created trust case }
+        "403": { description: Insufficient role permissions }
+        "422": { description: Validation error or forbidden secret material }
   /api/v1/trust-cases/{id}:
     get:
       summary: Get full trust case details scoped to the authenticated firm
@@ -99,71 +91,136 @@ paths:
           required: true
           schema: { type: string, format: uuid }
       responses:
-        "200":
-          description: Trust case detail
-        "404":
-          description: Trust case not found in current firm
-  /api/v1/audit-logs:
-    get:
-      summary: List append-only audit logs for the authenticated firm
-      operationId: listAuditLogs
-      responses:
-        "200":
-          description: Audit log events
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [audit_logs]
-                properties:
-                  audit_logs:
-                    type: array
-                    items: { $ref: "#/components/schemas/AuditLog" }
-  /api/v1/guardrails/test-scan:
-    post:
-      summary: Test a JSON payload against the zero-custody secret scanner middleware
-      operationId: testSecretScan
+        "200": { description: Trust case detail }
+        "404": { description: Not found in current firm }
+  /api/v1/trust-cases/{id}/status:
+    patch:
+      summary: Transition trust case lifecycle status
+      operationId: updateTrustCaseStatus
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
-              additionalProperties: true
+              required: [status]
+              properties:
+                status:
+                  type: string
+                  enum: [draft, onboarding, vault_pending, active, check_in_due, triggered, archived]
       responses:
-        "200":
-          description: Payload passed zero-custody inspection
-        "422":
-          description: Zero-custody violation rejected before handler execution
+        "200": { description: Updated trust case }
+        "422": { description: Invalid status transition }
+  /api/v1/trust-cases/{id}/invitations:
+    post:
+      summary: Issue a single-use magic-link invitation (SHA-256 hash stored only)
+      operationId: createInvitation
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, role]
+              properties:
+                email: { type: string, format: email }
+                role: { type: string, enum: [client, successor, advisor] }
+      responses:
+        "201": { description: Invitation created with one-time invite_token }
+  /api/v1/trust-cases/{id}/assets:
+    post:
+      summary: Add a non-vault asset inventory item (supports browser-encrypted notes)
+      operationId: addAssetInventory
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateAssetInventoryInput" }
+      responses:
+        "201": { description: Asset added }
+        "422": { description: Validation error or invalid encrypted envelope }
+  /api/v1/trust-cases/{id}/assets/{assetId}:
+    delete:
+      summary: Remove a non-vault asset inventory item
+      operationId: deleteAssetInventory
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: assetId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "204": { description: Deleted }
+        "404": { description: Not found }
+  /api/v1/trust-cases/{id}/signers/{signerId}/encrypted-hint:
+    put:
+      summary: Store a server-blind AES-256-GCM encrypted location hint envelope
+      operationId: updateSignerEncryptedHint
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: signerId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [encrypted_location_hint]
+              properties:
+                encrypted_location_hint: { $ref: "#/components/schemas/EncryptedEnvelope" }
+      responses:
+        "200": { description: Signer updated }
+        "422": { description: Invalid envelope or forbidden plaintext field }
+  /api/v1/audit-logs:
+    get:
+      summary: List append-only audit logs for the authenticated firm
+      operationId: listAuditLogs
+      responses:
+        "200": { description: Audit log events }
+  /api/v1/guardrails/test-scan:
+    post:
+      summary: Test a JSON payload against the zero-custody secret scanner middleware
+      operationId: testSecretScan
+      responses:
+        "200": { description: Clean }
+        "422": { description: Blocked by zero-custody scanner }
 components:
   schemas:
-    Firm:
+    EncryptedEnvelope:
       type: object
-      required: [id, name, slug, brand_primary_color, subscription_status]
+      required: [v, alg, kdf, iterations, salt, iv, ciphertext]
       properties:
-        id: { type: string, format: uuid }
-        name: { type: string }
-        slug: { type: string }
-        brand_primary_color: { type: string }
-        logo_url: { type: string, nullable: true }
-        jurisdiction_state: { type: string, nullable: true }
-        subscription_status:
-          type: string
-          enum: [trialing, active, past_due, canceled]
-    TrustCase:
-      type: object
-      required: [id, firm_id, trust_name, governing_state, key_topology, status]
-      properties:
-        id: { type: string, format: uuid }
-        firm_id: { type: string, format: uuid }
-        trust_name: { type: string }
-        governing_state: { type: string }
-        key_topology:
-          type: string
-          enum: [grantor_majority_2_of_3, collaborative_advisor_2_of_3, timelocked_recovery]
-        status:
-          type: string
-          enum: [draft, onboarding, vault_pending, active, check_in_due, triggered, archived]
+        v: { type: integer, const: 1 }
+        alg: { type: string, const: AES-256-GCM }
+        kdf: { type: string, const: PBKDF2-SHA256 }
+        iterations: { type: integer, minimum: 100000 }
+        salt: { type: string, description: Base64-encoded >= 16 bytes }
+        iv: { type: string, description: Base64-encoded exactly 12 bytes }
+        ciphertext: { type: string, description: Base64-encoded AES-GCM ciphertext + tag }
     CreateTrustCaseInput:
       type: object
       required: [trust_name, governing_state]
@@ -175,14 +232,14 @@ components:
           enum: [grantor_majority_2_of_3, collaborative_advisor_2_of_3, timelocked_recovery]
         client_email: { type: string, format: email }
         successor_email: { type: string, format: email }
-    AuditLog:
+    CreateAssetInventoryInput:
       type: object
-      required: [id, firm_id, action, metadata, created_at]
+      required: [asset_category, institution_or_label]
       properties:
-        id: { type: string, format: uuid }
-        firm_id: { type: string, format: uuid }
-        trust_case_id: { type: string, format: uuid, nullable: true }
-        actor_user_id: { type: string, format: uuid, nullable: true }
-        action: { type: string }
-        metadata: { type: object, additionalProperties: true }
-        created_at: { type: string, format: date-time }
+        asset_category:
+          type: string
+          enum: [exchange_account, hardware_wallet, software_wallet, other]
+        institution_or_label: { type: string, minLength: 2, maxLength: 160 }
+        public_identifier: { type: string }
+        network_hint: { type: string }
+        encrypted_notes: { $ref: "#/components/schemas/EncryptedEnvelope" }

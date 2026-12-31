@@ -1,6 +1,8 @@
 package domain
 
 import (
+	"encoding/base64"
+	"errors"
 	"time"
 
 	"github.com/google/uuid"
@@ -35,6 +37,66 @@ const (
 	CaseStatusArchived     = "archived"
 )
 
+var allowedStatusTransitions = map[string]map[string]bool{
+	CaseStatusDraft: {
+		CaseStatusOnboarding: true,
+		CaseStatusArchived:   true,
+	},
+	CaseStatusOnboarding: {
+		CaseStatusVaultPending: true,
+		CaseStatusArchived:     true,
+	},
+	CaseStatusVaultPending: {
+		CaseStatusActive:     true,
+		CaseStatusOnboarding: true,
+		CaseStatusArchived:   true,
+	},
+	CaseStatusActive: {
+		CaseStatusCheckInDue: true,
+		CaseStatusTriggered:  true,
+		CaseStatusArchived:   true,
+	},
+	CaseStatusCheckInDue: {
+		CaseStatusActive:    true,
+		CaseStatusTriggered: true,
+		CaseStatusArchived:  true,
+	},
+	CaseStatusTriggered: {
+		CaseStatusArchived: true,
+	},
+	CaseStatusArchived: {},
+}
+
+// ValidateStatusTransition returns true when moving a trust case from -> to
+// is permitted by the lifecycle state machine.
+func ValidateStatusTransition(from, to string) bool {
+	next, ok := allowedStatusTransitions[from]
+	if !ok {
+		return false
+	}
+	return next[to]
+}
+
+// AllowedTransitions returns the ordered list of valid next statuses.
+func AllowedTransitions(from string) []string {
+	switch from {
+	case CaseStatusDraft:
+		return []string{CaseStatusOnboarding, CaseStatusArchived}
+	case CaseStatusOnboarding:
+		return []string{CaseStatusVaultPending, CaseStatusArchived}
+	case CaseStatusVaultPending:
+		return []string{CaseStatusActive, CaseStatusOnboarding, CaseStatusArchived}
+	case CaseStatusActive:
+		return []string{CaseStatusCheckInDue, CaseStatusTriggered, CaseStatusArchived}
+	case CaseStatusCheckInDue:
+		return []string{CaseStatusActive, CaseStatusTriggered, CaseStatusArchived}
+	case CaseStatusTriggered:
+		return []string{CaseStatusArchived}
+	default:
+		return []string{}
+	}
+}
+
 // EncryptedEnvelope represents a server-blind client-side Web Crypto blob.
 type EncryptedEnvelope struct {
 	Version    int    `json:"v"`
@@ -44,6 +106,40 @@ type EncryptedEnvelope struct {
 	Salt       string `json:"salt"`
 	IV         string `json:"iv"`
 	Ciphertext string `json:"ciphertext"`
+}
+
+// ValidateEncryptedEnvelope ensures the API only persists well-formed
+// AES-256-GCM / PBKDF2-SHA256 client-side ciphertext envelopes.
+func ValidateEncryptedEnvelope(env *EncryptedEnvelope) error {
+	if env == nil {
+		return errors.New("encrypted envelope is required")
+	}
+	if env.Version != 1 {
+		return errors.New("encrypted envelope version must be 1")
+	}
+	if env.Alg != "AES-256-GCM" {
+		return errors.New("encrypted envelope alg must be AES-256-GCM")
+	}
+	if env.KDF != "PBKDF2-SHA256" {
+		return errors.New("encrypted envelope kdf must be PBKDF2-SHA256")
+	}
+	if env.Iterations < 100000 {
+		return errors.New("encrypted envelope iterations must be at least 100000")
+	}
+
+	saltBytes, err := base64.StdEncoding.DecodeString(env.Salt)
+	if err != nil || len(saltBytes) < 16 {
+		return errors.New("encrypted envelope salt must be valid base64 with at least 16 bytes")
+	}
+	ivBytes, err := base64.StdEncoding.DecodeString(env.IV)
+	if err != nil || len(ivBytes) != 12 {
+		return errors.New("encrypted envelope iv must be valid base64 with exactly 12 bytes")
+	}
+	ctBytes, err := base64.StdEncoding.DecodeString(env.Ciphertext)
+	if err != nil || len(ctBytes) < 16 {
+		return errors.New("encrypted envelope ciphertext must be valid base64 with at least 16 bytes")
+	}
+	return nil
 }
 
 type Firm struct {
@@ -94,6 +190,57 @@ type TrustCase struct {
 	UpdatedAt       time.Time  `json:"updated_at"`
 }
 
+type CaseInvitation struct {
+	ID              uuid.UUID  `json:"id"`
+	FirmID          uuid.UUID  `json:"firm_id"`
+	TrustCaseID     uuid.UUID  `json:"trust_case_id"`
+	InvitedByUserID *uuid.UUID `json:"invited_by_user_id"`
+	Email           string     `json:"email"`
+	Role            string     `json:"role"`
+	TokenHash       string     `json:"-"`
+	ExpiresAt       time.Time  `json:"expires_at"`
+	AcceptedAt      *time.Time `json:"accepted_at"`
+	CreatedAt       time.Time  `json:"created_at"`
+}
+
+type InvitationPreview struct {
+	FirmName          string     `json:"firm_name"`
+	FirmSlug          string     `json:"firm_slug"`
+	BrandPrimaryColor string     `json:"brand_primary_color"`
+	TrustName         string     `json:"trust_name"`
+	GoverningState    string     `json:"governing_state"`
+	Role              string     `json:"role"`
+	Email             string     `json:"email"`
+	ExpiresAt         time.Time  `json:"expires_at"`
+	AcceptedAt        *time.Time `json:"accepted_at"`
+}
+
+type CreateInvitationInput struct {
+	Email string `json:"email"`
+	Role  string `json:"role"`
+}
+
+type CreateInvitationResponse struct {
+	Invitation  CaseInvitation `json:"invitation"`
+	InviteToken string         `json:"invite_token"`
+	InviteURL   string         `json:"invite_url"`
+}
+
+type AcceptInvitationInput struct {
+	FullName string `json:"full_name"`
+}
+
+type AcceptInvitationResponse struct {
+	Invitation  CaseInvitation `json:"invitation"`
+	TrustCaseID uuid.UUID      `json:"trust_case_id"`
+	FirmSlug    string         `json:"firm_slug"`
+	Role        string         `json:"role"`
+}
+
+type UpdateTrustCaseStatusInput struct {
+	Status string `json:"status"`
+}
+
 type AssetInventoryItem struct {
 	ID                 uuid.UUID          `json:"id"`
 	FirmID             uuid.UUID          `json:"firm_id"`
@@ -105,6 +252,14 @@ type AssetInventoryItem struct {
 	EncryptedNotes     *EncryptedEnvelope `json:"encrypted_notes"`
 	CreatedAt          time.Time          `json:"created_at"`
 	UpdatedAt          time.Time          `json:"updated_at"`
+}
+
+type CreateAssetInventoryInput struct {
+	AssetCategory      string             `json:"asset_category"`
+	InstitutionOrLabel string             `json:"institution_or_label"`
+	PublicIdentifier   string             `json:"public_identifier"`
+	NetworkHint        string             `json:"network_hint"`
+	EncryptedNotes     *EncryptedEnvelope `json:"encrypted_notes"`
 }
 
 type Vault struct {
@@ -137,6 +292,10 @@ type VaultSigner struct {
 	VerificationSignature *string            `json:"verification_signature,omitempty"`
 	VerifiedAt            *time.Time         `json:"verified_at"`
 	CreatedAt             time.Time          `json:"created_at"`
+}
+
+type UpdateSignerEncryptedHintInput struct {
+	EncryptedLocationHint *EncryptedEnvelope `json:"encrypted_location_hint"`
 }
 
 type Document struct {
@@ -176,6 +335,7 @@ type AuditLog struct {
 
 type TrustCaseDetail struct {
 	TrustCase      TrustCase            `json:"trust_case"`
+	Invitations    []CaseInvitation     `json:"invitations"`
 	Vaults         []Vault              `json:"vaults"`
 	Signers        []VaultSigner        `json:"signers"`
 	AssetInventory []AssetInventoryItem `json:"asset_inventory"`

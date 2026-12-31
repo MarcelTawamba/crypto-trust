@@ -56,6 +56,10 @@ func NewRouter(cfg Config) http.Handler {
 
 	r.Get("/health", h.Health)
 
+	// Public magic-link token routes (still protected by SecretScannerMiddleware).
+	r.Get("/api/v1/invitations/{token}", h.GetInvitationPreview)
+	r.Post("/api/v1/invitations/{token}/accept", h.AcceptInvitation)
+
 	r.Route("/api/v1", func(api chi.Router) {
 		api.Use(auth.Middleware(cfg.Store, cfg.SandboxMode, cfg.TokenVerifier))
 
@@ -66,6 +70,18 @@ func NewRouter(cfg Config) http.Handler {
 		api.Get("/trust-cases/{id}", h.GetTrustCase)
 		api.With(auth.RequireRoles(domain.RoleFirmAdmin, domain.RoleAttorney)).
 			Post("/trust-cases", h.CreateTrustCase)
+		api.With(auth.RequireRoles(domain.RoleFirmAdmin, domain.RoleAttorney)).
+			Patch("/trust-cases/{id}/status", h.UpdateTrustCaseStatus)
+		api.With(auth.RequireRoles(domain.RoleFirmAdmin, domain.RoleAttorney)).
+			Post("/trust-cases/{id}/invitations", h.CreateInvitation)
+
+		api.With(auth.RequireRoles(domain.RoleFirmAdmin, domain.RoleAttorney, domain.RoleClient)).
+			Post("/trust-cases/{id}/assets", h.AddAssetInventory)
+		api.With(auth.RequireRoles(domain.RoleFirmAdmin, domain.RoleAttorney, domain.RoleClient)).
+			Delete("/trust-cases/{id}/assets/{assetId}", h.DeleteAssetInventory)
+
+		api.With(auth.RequireRoles(domain.RoleFirmAdmin, domain.RoleAttorney, domain.RoleClient, domain.RoleSuccessor)).
+			Put("/trust-cases/{id}/signers/{signerId}/encrypted-hint", h.UpdateSignerEncryptedHint)
 
 		api.With(auth.RequireRoles(domain.RoleFirmAdmin, domain.RoleAttorney)).
 			Get("/audit-logs", h.ListAuditLogs)

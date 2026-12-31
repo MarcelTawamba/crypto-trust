@@ -1,23 +1,44 @@
 import { useState } from 'react';
+import type { FormEvent } from 'react';
 import {
   CheckCircle2,
   Clock,
+  Copy,
+  ExternalLink,
   Eye,
   EyeOff,
   FileText,
   KeyRound,
   Lock,
+  Mail,
+  Plus,
+  ShieldAlert,
   ShieldCheck,
+  Trash2,
+  Unlock,
   Wallet,
   X,
 } from 'lucide-react';
-import type { TrustCaseDetail } from '../types/domain';
+import { ApiError, api } from '../lib/api';
+import type { SandboxContext } from '../lib/api';
+import { decryptHint, encryptHint } from '../lib/webCrypto';
+import { ALLOWED_STATUS_TRANSITIONS } from '../types/domain';
+import type {
+  CaseStatus,
+  CreateInvitationResponse,
+  EncryptedEnvelope,
+  InviteRole,
+  TrustCaseDetail,
+} from '../types/domain';
 import { StatusBadge, chainLabel, formatTopology, shortenHex } from './StatusBadge';
 
 interface Props {
+  ctx: SandboxContext;
   detail: TrustCaseDetail | null;
   loading: boolean;
   onClose: () => void;
+  onRefresh: (caseId: string) => Promise<void>;
+  onPreviewInvite: (token: string) => void;
 }
 
 const ROLE_LABELS: Record<string, string> = {
@@ -33,13 +54,172 @@ const DOC_LABELS: Record<string, string> = {
   sovereign_recovery_kit: 'Sovereign Recovery Kit (app.safe.global)',
 };
 
-export function TrustCaseDrawer({ detail, loading, onClose }: Props) {
+export function TrustCaseDrawer({
+  ctx,
+  detail,
+  loading,
+  onClose,
+  onRefresh,
+  onPreviewInvite,
+}: Props) {
   const [expandedHints, setExpandedHints] = useState<Record<string, boolean>>({});
+  const [hintMode, setHintMode] = useState<Record<string, 'encrypt' | 'decrypt' | null>>({});
+  const [hintDraft, setHintDraft] = useState<Record<string, string>>({});
+  const [hintPass, setHintPass] = useState<Record<string, string>>({});
+  const [hintStatus, setHintStatus] = useState<Record<string, { ok: boolean; msg: string }>>({});
+  const [hintBusy, setHintBusy] = useState<Record<string, boolean>>({});
+
+  // Invite form state
+  const [inviteEmail, setInviteEmail] = useState('');
+  const [inviteRole, setInviteRole] = useState<InviteRole>('successor');
+  const [inviteBusy, setInviteBusy] = useState(false);
+  const [inviteError, setInviteError] = useState<string | null>(null);
+  const [latestInvite, setLatestInvite] = useState<CreateInvitationResponse | null>(null);
+
+  // Asset inventory form state
+  const [showAssetForm, setShowAssetForm] = useState(false);
+  const [assetCategory, setAssetCategory] = useState<
+    'exchange_account' | 'hardware_wallet' | 'software_wallet' | 'other'
+  >('exchange_account');
+  const [assetLabel, setAssetLabel] = useState('');
+  const [assetPubId, setAssetPubId] = useState('');
+  const [assetNetwork, setAssetNetwork] = useState('');
+  const [assetNotes, setAssetNotes] = useState('');
+  const [assetPassphrase, setAssetPassphrase] = useState('');
+  const [assetBusy, setAssetBusy] = useState(false);
+  const [assetError, setAssetError] = useState<string | null>(null);
+
+  // Decrypt asset notes state
+  const [assetDecryptPass, setAssetDecryptPass] = useState<Record<string, string>>({});
+  const [assetDecrypted, setAssetDecrypted] = useState<Record<string, string>>({});
+  const [assetDecryptErr, setAssetDecryptErr] = useState<Record<string, string>>({});
+
+  // Status transition state
+  const [statusBusy, setStatusBusy] = useState(false);
+  const [statusError, setStatusError] = useState<string | null>(null);
 
   if (!loading && !detail) return null;
 
-  const toggleHint = (id: string) =>
-    setExpandedHints((prev) => ({ ...prev, [id]: !prev[id] }));
+  const canManageCase = ctx.role === 'attorney' || ctx.role === 'firm_admin';
+  const canEditAssets = canManageCase || ctx.role === 'client';
+  const canEditHints = canEditAssets || ctx.role === 'successor';
+
+  const handleStatusChange = async (nextStatus: CaseStatus) => {
+    if (!detail) return;
+    setStatusBusy(true);
+    setStatusError(null);
+    try {
+      await api.updateCaseStatus(ctx, detail.trust_case.id, nextStatus);
+      await onRefresh(detail.trust_case.id);
+    } catch (err) {
+      setStatusError(err instanceof ApiError ? `${err.code}: ${err.message}` : 'Status update failed.');
+    } finally {
+      setStatusBusy(false);
+    }
+  };
+
+  const handleCreateInvite = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!detail) return;
+    setInviteBusy(true);
+    setInviteError(null);
+    try {
+      const resp = await api.createInvitation(ctx, detail.trust_case.id, inviteEmail.trim(), inviteRole);
+      setLatestInvite(resp);
+      setInviteEmail('');
+      await onRefresh(detail.trust_case.id);
+    } catch (err) {
+      setInviteError(err instanceof ApiError ? `${err.code}: ${err.message}` : 'Invite creation failed.');
+    } finally {
+      setInviteBusy(false);
+    }
+  };
+
+  const handleAddAsset = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!detail) return;
+    setAssetBusy(true);
+    setAssetError(null);
+    try {
+      let encryptedNotes: EncryptedEnvelope | null = null;
+      if (assetNotes.trim()) {
+        encryptedNotes = await encryptHint(assetNotes.trim(), assetPassphrase);
+      }
+      await api.addAssetInventory(ctx, detail.trust_case.id, {
+        asset_category: assetCategory,
+        institution_or_label: assetLabel.trim(),
+        public_identifier: assetPubId.trim() || undefined,
+        network_hint: assetNetwork.trim() || undefined,
+        encrypted_notes: encryptedNotes,
+      });
+      setAssetLabel('');
+      setAssetPubId('');
+      setAssetNetwork('');
+      setAssetNotes('');
+      setAssetPassphrase('');
+      setShowAssetForm(false);
+      await onRefresh(detail.trust_case.id);
+    } catch (err) {
+      setAssetError(err instanceof Error ? err.message : 'Unable to save asset.');
+    } finally {
+      setAssetBusy(false);
+    }
+  };
+
+  const handleDeleteAsset = async (assetId: string) => {
+    if (!detail) return;
+    try {
+      await api.deleteAssetInventory(ctx, detail.trust_case.id, assetId);
+      await onRefresh(detail.trust_case.id);
+    } catch (err) {
+      setAssetError(err instanceof ApiError ? err.message : 'Unable to remove asset.');
+    }
+  };
+
+  const handleEncryptSignerHint = async (signerId: string) => {
+    if (!detail) return;
+    const plain = (hintDraft[signerId] ?? '').trim();
+    const pass = hintPass[signerId] ?? '';
+    setHintBusy((p) => ({ ...p, [signerId]: true }));
+    setHintStatus((p) => ({ ...p, [signerId]: { ok: true, msg: 'Encrypting in browser (PBKDF2 600k)…' } }));
+    try {
+      const env = await encryptHint(plain, pass);
+      await api.updateSignerEncryptedHint(ctx, detail.trust_case.id, signerId, env);
+      setHintDraft((p) => ({ ...p, [signerId]: '' }));
+      setHintPass((p) => ({ ...p, [signerId]: '' }));
+      setHintStatus((p) => ({
+        ...p,
+        [signerId]: { ok: true, msg: 'Encrypted in browser and saved as server-blind AES-256-GCM envelope.' },
+      }));
+      setExpandedHints((p) => ({ ...p, [signerId]: true }));
+      await onRefresh(detail.trust_case.id);
+    } catch (err) {
+      setHintStatus((p) => ({
+        ...p,
+        [signerId]: { ok: false, msg: err instanceof Error ? err.message : 'Encryption failed.' },
+      }));
+    } finally {
+      setHintBusy((p) => ({ ...p, [signerId]: false }));
+    }
+  };
+
+  const handleDecryptSignerHint = async (signerId: string, env: EncryptedEnvelope) => {
+    const pass = hintPass[signerId] ?? '';
+    setHintBusy((p) => ({ ...p, [signerId]: true }));
+    try {
+      const plain = await decryptHint(env, pass);
+      setHintStatus((p) => ({ ...p, [signerId]: { ok: true, msg: `Decrypted locally: "${plain}"` } }));
+    } catch (err) {
+      setHintStatus((p) => ({
+        ...p,
+        [signerId]: { ok: false, msg: err instanceof Error ? err.message : 'Decryption failed.' },
+      }));
+    } finally {
+      setHintBusy((p) => ({ ...p, [signerId]: false }));
+    }
+  };
+
+  const nextStatuses = detail ? ALLOWED_STATUS_TRANSITIONS[detail.trust_case.status] ?? [] : [];
 
   return (
     <div
@@ -53,6 +233,7 @@ export function TrustCaseDrawer({ detail, loading, onClose }: Props) {
         className="flex h-full w-full max-w-2xl flex-col bg-white shadow-2xl border-l border-slate-200"
         onClick={(e) => e.stopPropagation()}
       >
+        {/* Header */}
         <div className="flex items-start justify-between gap-4 border-b border-slate-200 px-6 py-5">
           <div className="min-w-0">
             {detail ? (
@@ -72,6 +253,25 @@ export function TrustCaseDrawer({ detail, loading, onClose }: Props) {
                 <p className="mt-0.5 font-mono text-xs text-slate-500">
                   Case ID: {detail.trust_case.id}
                 </p>
+                {canManageCase && nextStatuses.length > 0 && (
+                  <div className="mt-3 flex flex-wrap items-center gap-1.5">
+                    <span className="text-[11px] font-medium text-slate-500 mr-1">Move to:</span>
+                    {nextStatuses.map((ns) => (
+                      <button
+                        key={ns}
+                        type="button"
+                        disabled={statusBusy}
+                        onClick={() => void handleStatusChange(ns)}
+                        className="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+                      >
+                        {ns.replace('_', ' ')}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                {statusError && (
+                  <div className="mt-2 text-xs text-rose-700">{statusError}</div>
+                )}
               </>
             ) : (
               <div className="h-6 w-56 animate-pulse rounded bg-slate-200" />
@@ -96,6 +296,114 @@ export function TrustCaseDrawer({ detail, loading, onClose }: Props) {
             </div>
           ) : (
             <>
+              {/* Magic-Link Invitations */}
+              <section>
+                <div className="mb-2 flex items-center gap-2 text-xs font-semibold uppercase tracking-wide text-slate-500">
+                  <Mail className="h-4 w-4 text-brand" />
+                  Magic-Link Case Invitations
+                </div>
+                {canManageCase && (
+                  <form
+                    onSubmit={handleCreateInvite}
+                    className="mb-3 flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 p-3"
+                  >
+                    <input
+                      type="email"
+                      required
+                      value={inviteEmail}
+                      onChange={(e) => setInviteEmail(e.target.value)}
+                      placeholder="sarah@example.com"
+                      className="min-w-[180px] flex-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-slate-200"
+                    />
+                    <select
+                      value={inviteRole}
+                      onChange={(e) => setInviteRole(e.target.value as InviteRole)}
+                      className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                    >
+                      <option value="client">Client (Grantor)</option>
+                      <option value="successor">Successor Trustee</option>
+                      <option value="advisor">Backup Advisor</option>
+                    </select>
+                    <button
+                      type="submit"
+                      disabled={inviteBusy}
+                      style={{ backgroundColor: 'var(--firm-primary)' }}
+                      className="rounded-lg px-3 py-1.5 text-xs font-medium text-white hover:opacity-90 disabled:opacity-60"
+                    >
+                      {inviteBusy ? 'Sending…' : 'Create Invite'}
+                    </button>
+                  </form>
+                )}
+
+                {inviteError && (
+                  <div className="mb-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
+                    {inviteError}
+                  </div>
+                )}
+
+                {latestInvite && (
+                  <div className="mb-3 rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-900 space-y-2">
+                    <div className="font-semibold">
+                      One-time magic link created (only SHA-256 hash is stored on server):
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <code className="flex-1 truncate rounded bg-white px-2 py-1 font-mono text-[11px] border border-emerald-200">
+                        {window.location.origin}
+                        {latestInvite.invite_url}
+                      </code>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void navigator.clipboard?.writeText(
+                            `${window.location.origin}${latestInvite.invite_url}`,
+                          )
+                        }
+                        className="inline-flex items-center gap-1 rounded-md border border-emerald-300 bg-white px-2 py-1 font-medium text-emerald-800 hover:bg-emerald-100"
+                      >
+                        <Copy className="h-3 w-3" /> Copy
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onPreviewInvite(latestInvite.invite_token)}
+                        className="inline-flex items-center gap-1 rounded-md bg-emerald-700 px-2.5 py-1 font-medium text-white hover:bg-emerald-800"
+                      >
+                        <ExternalLink className="h-3 w-3" /> Preview Invite
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {detail.invitations.length === 0 ? (
+                  <p className="text-xs text-slate-500">No invitations sent yet.</p>
+                ) : (
+                  <div className="divide-y divide-slate-100 rounded-xl border border-slate-200">
+                    {detail.invitations.map((inv) => (
+                      <div
+                        key={inv.id}
+                        className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-xs"
+                      >
+                        <div>
+                          <span className="font-medium text-slate-900">{inv.email}</span>
+                          <span className="ml-2 rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] text-slate-600">
+                            {inv.role}
+                          </span>
+                        </div>
+                        {inv.accepted_at ? (
+                          <span className="inline-flex items-center gap-1 text-emerald-700 font-medium">
+                            <CheckCircle2 className="h-3.5 w-3.5" /> Accepted
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 text-amber-700 font-medium">
+                            <Clock className="h-3.5 w-3.5" /> Pending (exp{' '}
+                            {new Date(inv.expires_at).toLocaleDateString()})
+                          </span>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+
               {/* Vault summary */}
               <section>
                 <div className="mb-2 flex items-center gap-2 text-xs font-semibold uppercase tracking-wide text-slate-500">
@@ -145,11 +453,11 @@ export function TrustCaseDrawer({ detail, loading, onClose }: Props) {
                 )}
               </section>
 
-              {/* Signers + Server-Blind Ciphertext Inspector */}
+              {/* Signers + Zero-Knowledge Encrypt/Decrypt/Inspect */}
               <section>
                 <div className="mb-2 flex items-center gap-2 text-xs font-semibold uppercase tracking-wide text-slate-500">
                   <KeyRound className="h-4 w-4 text-brand" />
-                  Verified Signers & Server-Blind Hints
+                  Verified Signers & Zero-Knowledge Location Hints
                 </div>
                 {detail.signers.length === 0 ? (
                   <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50 p-4 text-sm text-slate-600">
@@ -159,6 +467,8 @@ export function TrustCaseDrawer({ detail, loading, onClose }: Props) {
                   <div className="space-y-2.5">
                     {detail.signers.map((sg) => {
                       const isOpen = !!expandedHints[sg.id];
+                      const mode = hintMode[sg.id] ?? null;
+                      const st = hintStatus[sg.id];
                       return (
                         <div
                           key={sg.id}
@@ -191,29 +501,126 @@ export function TrustCaseDrawer({ detail, loading, onClose }: Props) {
                             </div>
                           </div>
 
-                          {sg.encrypted_location_hint && (
-                            <div className="mt-3 border-t border-slate-100 pt-2.5">
+                          <div className="mt-3 flex flex-wrap items-center gap-3 border-t border-slate-100 pt-2.5 text-xs">
+                            {sg.encrypted_location_hint && (
                               <button
                                 type="button"
-                                onClick={() => toggleHint(sg.id)}
-                                className="inline-flex items-center gap-1.5 text-xs font-medium text-brand hover:underline"
+                                onClick={() =>
+                                  setExpandedHints((p) => ({ ...p, [sg.id]: !p[sg.id] }))
+                                }
+                                className="inline-flex items-center gap-1 font-medium text-brand hover:underline"
+                              >
+                                {isOpen ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                                {isOpen ? 'Hide ciphertext' : 'Inspect server ciphertext'}
+                              </button>
+                            )}
+                            {canEditHints && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setHintMode((p) => ({
+                                    ...p,
+                                    [sg.id]: p[sg.id] === 'encrypt' ? null : 'encrypt',
+                                  }))
+                                }
+                                className="inline-flex items-center gap-1 font-medium text-slate-700 hover:underline"
                               >
                                 <Lock className="h-3.5 w-3.5" />
-                                {isOpen ? (
-                                  <>
-                                    <EyeOff className="h-3.5 w-3.5" /> Hide server-stored ciphertext
-                                  </>
-                                ) : (
-                                  <>
-                                    <Eye className="h-3.5 w-3.5" /> Inspect what the Go server actually stores
-                                  </>
-                                )}
+                                Encrypt &amp; update hint
                               </button>
-                              {isOpen && (
-                                <pre className="mt-2 overflow-x-auto rounded-lg bg-slate-900 p-3 font-mono text-[11px] leading-relaxed text-emerald-300">
-                                  {JSON.stringify(sg.encrypted_location_hint, null, 2)}
-                                </pre>
+                            )}
+                            {sg.encrypted_location_hint && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setHintMode((p) => ({
+                                    ...p,
+                                    [sg.id]: p[sg.id] === 'decrypt' ? null : 'decrypt',
+                                  }))
+                                }
+                                className="inline-flex items-center gap-1 font-medium text-slate-700 hover:underline"
+                              >
+                                <Unlock className="h-3.5 w-3.5" />
+                                Decrypt locally
+                              </button>
+                            )}
+                          </div>
+
+                          {isOpen && sg.encrypted_location_hint && (
+                            <pre className="mt-2 overflow-x-auto rounded-lg bg-slate-900 p-3 font-mono text-[11px] leading-relaxed text-emerald-300">
+                              {JSON.stringify(sg.encrypted_location_hint, null, 2)}
+                            </pre>
+                          )}
+
+                          {mode === 'encrypt' && (
+                            <div className="mt-3 space-y-2 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs">
+                              <input
+                                value={hintDraft[sg.id] ?? ''}
+                                onChange={(e) =>
+                                  setHintDraft((p) => ({ ...p, [sg.id]: e.target.value }))
+                                }
+                                placeholder="Physical location (stays in browser), e.g., Chase Safe Deposit Box #412"
+                                className="w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                              />
+                              <input
+                                type="password"
+                                value={hintPass[sg.id] ?? ''}
+                                onChange={(e) =>
+                                  setHintPass((p) => ({ ...p, [sg.id]: e.target.value }))
+                                }
+                                placeholder="Case Recovery Passphrase (min 8 chars, never sent to server)"
+                                className="w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                              />
+                              <button
+                                type="button"
+                                disabled={!!hintBusy[sg.id]}
+                                onClick={() => void handleEncryptSignerHint(sg.id)}
+                                style={{ backgroundColor: 'var(--firm-primary)' }}
+                                className="rounded px-3 py-1.5 text-xs font-medium text-white hover:opacity-90 disabled:opacity-60"
+                              >
+                                {hintBusy[sg.id] ? 'Encrypting…' : 'Encrypt in Browser & Save'}
+                              </button>
+                            </div>
+                          )}
+
+                          {mode === 'decrypt' && sg.encrypted_location_hint && (
+                            <div className="mt-3 flex flex-wrap items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs">
+                              <input
+                                type="password"
+                                value={hintPass[sg.id] ?? ''}
+                                onChange={(e) =>
+                                  setHintPass((p) => ({ ...p, [sg.id]: e.target.value }))
+                                }
+                                placeholder="Enter Case Recovery Passphrase"
+                                className="min-w-[180px] flex-1 rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                              />
+                              <button
+                                type="button"
+                                disabled={!!hintBusy[sg.id]}
+                                onClick={() =>
+                                  void handleDecryptSignerHint(sg.id, sg.encrypted_location_hint!)
+                                }
+                                className="rounded bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-60"
+                              >
+                                Decrypt in Browser
+                              </button>
+                            </div>
+                          )}
+
+                          {st && (
+                            <div
+                              className={`mt-2 flex items-start gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] ${
+                                st.ok
+                                  ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                                  : 'bg-rose-50 text-rose-800 border border-rose-200'
+                              }`}
+                            >
+                              {st.ok ? (
+                                <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                              ) : (
+                                <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                               )}
+                              <span className="break-words">{st.msg}</span>
                             </div>
                           )}
                         </div>
@@ -225,10 +632,107 @@ export function TrustCaseDrawer({ detail, loading, onClose }: Props) {
 
               {/* Non-Vault Asset Inventory */}
               <section>
-                <div className="mb-2 flex items-center gap-2 text-xs font-semibold uppercase tracking-wide text-slate-500">
-                  <Wallet className="h-4 w-4 text-brand" />
-                  Exhibit A Asset Inventory (Non-Vault Holdings)
+                <div className="mb-2 flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wide text-slate-500">
+                    <Wallet className="h-4 w-4 text-brand" />
+                    Exhibit A Asset Inventory (Non-Vault Holdings)
+                  </div>
+                  {canEditAssets && (
+                    <button
+                      type="button"
+                      onClick={() => setShowAssetForm((v) => !v)}
+                      className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+                    >
+                      <Plus className="h-3 w-3" /> Add Asset
+                    </button>
+                  )}
                 </div>
+
+                {showAssetForm && (
+                  <form
+                    onSubmit={handleAddAsset}
+                    className="mb-3 space-y-2.5 rounded-xl border border-slate-200 bg-slate-50 p-3.5 text-xs"
+                  >
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <select
+                        value={assetCategory}
+                        onChange={(e) =>
+                          setAssetCategory(
+                            e.target.value as
+                              | 'exchange_account'
+                              | 'hardware_wallet'
+                              | 'software_wallet'
+                              | 'other',
+                          )
+                        }
+                        className="rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                      >
+                        <option value="exchange_account">Exchange Account</option>
+                        <option value="hardware_wallet">Standalone Hardware Wallet</option>
+                        <option value="software_wallet">Software Wallet</option>
+                        <option value="other">Other</option>
+                      </select>
+                      <input
+                        required
+                        minLength={2}
+                        value={assetLabel}
+                        onChange={(e) => setAssetLabel(e.target.value)}
+                        placeholder="Institution / label (e.g., Kraken Pro)"
+                        className="rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                      />
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <input
+                        value={assetPubId}
+                        onChange={(e) => setAssetPubId(e.target.value)}
+                        placeholder="Public address / masked ref (never password)"
+                        className="rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                      />
+                      <input
+                        value={assetNetwork}
+                        onChange={(e) => setAssetNetwork(e.target.value)}
+                        placeholder="Network hint (e.g., Ethereum, Bitcoin)"
+                        className="rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                      />
+                    </div>
+                    <input
+                      value={assetNotes}
+                      onChange={(e) => setAssetNotes(e.target.value)}
+                      placeholder="Optional sensitive note (encrypted in browser before upload)"
+                      className="w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                    />
+                    {assetNotes.trim() && (
+                      <input
+                        type="password"
+                        required
+                        minLength={8}
+                        value={assetPassphrase}
+                        onChange={(e) => setAssetPassphrase(e.target.value)}
+                        placeholder="Case Recovery Passphrase (min 8 chars, never sent to server)"
+                        className="w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                      />
+                    )}
+                    {assetError && <div className="text-rose-700">{assetError}</div>}
+                    <div className="flex justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setShowAssetForm(false)}
+                        className="rounded border border-slate-300 bg-white px-3 py-1 text-xs font-medium text-slate-700"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={assetBusy}
+                        style={{ backgroundColor: 'var(--firm-primary)' }}
+                        className="rounded px-3 py-1 text-xs font-medium text-white hover:opacity-90 disabled:opacity-60"
+                      >
+                        {assetBusy ? 'Saving…' : 'Save Asset'}
+                      </button>
+                    </div>
+                  </form>
+                )}
+
                 {detail.asset_inventory.length === 0 ? (
                   <p className="rounded-xl border border-dashed border-slate-300 bg-slate-50 p-4 text-sm text-slate-600">
                     No external exchange accounts or legacy wallets recorded yet.
@@ -236,18 +740,77 @@ export function TrustCaseDrawer({ detail, loading, onClose }: Props) {
                 ) : (
                   <div className="divide-y divide-slate-100 rounded-xl border border-slate-200">
                     {detail.asset_inventory.map((item) => (
-                      <div key={item.id} className="flex items-center justify-between gap-4 p-3.5">
-                        <div className="min-w-0">
-                          <div className="truncate text-sm font-medium text-slate-900">
-                            {item.institution_or_label}
+                      <div key={item.id} className="p-3.5 space-y-2">
+                        <div className="flex items-center justify-between gap-4">
+                          <div className="min-w-0">
+                            <div className="truncate text-sm font-medium text-slate-900">
+                              {item.institution_or_label}
+                            </div>
+                            <div className="text-xs text-slate-500">
+                              {item.asset_category.replace('_', ' ')} · {item.network_hint ?? '—'}
+                            </div>
                           </div>
-                          <div className="text-xs text-slate-500">
-                            {item.asset_category.replace('_', ' ')} · {item.network_hint ?? '—'}
+                          <div className="flex items-center gap-2 shrink-0">
+                            <span className="font-mono text-xs text-slate-600">
+                              {item.public_identifier ? shortenHex(item.public_identifier, 10, 6) : '—'}
+                            </span>
+                            {canEditAssets && (
+                              <button
+                                type="button"
+                                onClick={() => void handleDeleteAsset(item.id)}
+                                className="rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                                aria-label={`Remove ${item.institution_or_label}`}
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            )}
                           </div>
                         </div>
-                        <div className="shrink-0 font-mono text-xs text-slate-600">
-                          {item.public_identifier ? shortenHex(item.public_identifier, 10, 6) : '—'}
-                        </div>
+                        {item.encrypted_notes && (
+                          <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                            <span className="inline-flex items-center gap-1 rounded bg-slate-100 px-2 py-0.5 text-slate-600">
+                              <Lock className="h-3 w-3" /> Encrypted note (AES-256-GCM)
+                            </span>
+                            <input
+                              type="password"
+                              value={assetDecryptPass[item.id] ?? ''}
+                              onChange={(e) =>
+                                setAssetDecryptPass((p) => ({ ...p, [item.id]: e.target.value }))
+                              }
+                              placeholder="Passphrase"
+                              className="w-32 rounded border border-slate-300 px-2 py-0.5 text-[11px]"
+                            />
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                try {
+                                  const plain = await decryptHint(
+                                    item.encrypted_notes!,
+                                    assetDecryptPass[item.id] ?? '',
+                                  );
+                                  setAssetDecrypted((p) => ({ ...p, [item.id]: plain }));
+                                  setAssetDecryptErr((p) => ({ ...p, [item.id]: '' }));
+                                } catch (err) {
+                                  setAssetDecryptErr((p) => ({
+                                    ...p,
+                                    [item.id]: err instanceof Error ? err.message : 'Failed',
+                                  }));
+                                }
+                              }}
+                              className="font-medium text-brand hover:underline"
+                            >
+                              Decrypt
+                            </button>
+                            {assetDecrypted[item.id] && (
+                              <span className="text-emerald-700 font-medium">
+                                &ldquo;{assetDecrypted[item.id]}&rdquo;
+                              </span>
+                            )}
+                            {assetDecryptErr[item.id] && (
+                              <span className="text-rose-700">{assetDecryptErr[item.id]}</span>
+                            )}
+                          </div>
+                        )}
                       </div>
                     ))}
                   </div>

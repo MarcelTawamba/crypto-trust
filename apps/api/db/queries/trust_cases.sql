@@ -29,6 +29,45 @@ INSERT INTO trust_cases (firm_id, client_id, attorney_id, trust_name, governing_
 VALUES ($1, $2, $3, $4, $5, $6, $7)
 RETURNING id, firm_id, client_id, attorney_id, trust_name, governing_state, key_topology, status, created_at, updated_at;
 
+-- name: UpdateTrustCaseStatus :one
+UPDATE trust_cases
+SET status = $3, updated_at = now()
+WHERE firm_id = $1 AND id = $2
+RETURNING id, firm_id, client_id, attorney_id, trust_name, governing_state, key_topology, status, created_at, updated_at;
+
+-- name: ListInvitationsByCase :many
+SELECT id, firm_id, trust_case_id, invited_by_user_id, email, role, expires_at, accepted_at, created_at
+FROM case_invitations
+WHERE firm_id = $1 AND trust_case_id = $2
+ORDER BY created_at DESC;
+
+-- name: CreateCaseInvitation :one
+INSERT INTO case_invitations (firm_id, trust_case_id, invited_by_user_id, email, role, token_hash, expires_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7)
+RETURNING id, firm_id, trust_case_id, invited_by_user_id, email, role, expires_at, accepted_at, created_at;
+
+-- name: GetInvitationPreviewByTokenHash :one
+SELECT
+    f.name AS firm_name,
+    f.slug AS firm_slug,
+    f.brand_primary_color,
+    tc.trust_name,
+    tc.governing_state,
+    ci.role,
+    ci.email,
+    ci.expires_at,
+    ci.accepted_at
+FROM case_invitations ci
+JOIN firms f ON f.id = ci.firm_id
+JOIN trust_cases tc ON tc.id = ci.trust_case_id AND tc.firm_id = ci.firm_id
+WHERE ci.token_hash = $1;
+
+-- name: MarkInvitationAccepted :one
+UPDATE case_invitations
+SET accepted_at = now()
+WHERE id = $1 AND accepted_at IS NULL
+RETURNING id, firm_id, trust_case_id, invited_by_user_id, email, role, expires_at, accepted_at, created_at;
+
 -- name: ListVaultsByCase :many
 SELECT id, firm_id, trust_case_id, chain_family, chain_id, vault_address, descriptor, safe_version, deployment_tx_hash, threshold, signer_count, is_verified, created_at, updated_at
 FROM vaults
@@ -42,11 +81,31 @@ JOIN vaults v ON v.id = vs.vault_id AND v.firm_id = $1
 WHERE vs.firm_id = $1 AND v.trust_case_id = $2
 ORDER BY vs.created_at ASC;
 
+-- name: UpdateSignerEncryptedHint :one
+UPDATE vault_signers vs
+SET encrypted_location_hint = $4
+FROM vaults v
+WHERE vs.vault_id = v.id
+  AND v.firm_id = $1
+  AND v.trust_case_id = $2
+  AND vs.firm_id = $1
+  AND vs.id = $3
+RETURNING vs.id, vs.firm_id, vs.vault_id, vs.user_id, vs.signer_role, vs.signer_type, vs.wallet_address, vs.hardware_label, vs.encrypted_location_hint, vs.verification_signature, vs.verified_at, vs.created_at;
+
 -- name: ListAssetInventoryByCase :many
 SELECT id, firm_id, trust_case_id, asset_category, institution_or_label, public_identifier, network_hint, encrypted_notes, created_at, updated_at
 FROM asset_inventory
 WHERE firm_id = $1 AND trust_case_id = $2
 ORDER BY created_at ASC;
+
+-- name: CreateAssetInventory :one
+INSERT INTO asset_inventory (firm_id, trust_case_id, asset_category, institution_or_label, public_identifier, network_hint, encrypted_notes)
+VALUES ($1, $2, $3, $4, $5, $6, $7)
+RETURNING id, firm_id, trust_case_id, asset_category, institution_or_label, public_identifier, network_hint, encrypted_notes, created_at, updated_at;
+
+-- name: DeleteAssetInventory :execrows
+DELETE FROM asset_inventory
+WHERE firm_id = $1 AND trust_case_id = $2 AND id = $3;
 
 -- name: ListDocumentsByCase :many
 SELECT id, firm_id, trust_case_id, doc_type, storage_path, sha256_hash, version, generated_by_user_id, generated_at

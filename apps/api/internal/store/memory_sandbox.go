@@ -15,6 +15,7 @@ type MemorySandboxStore struct {
 	mu             sync.RWMutex
 	firms          map[uuid.UUID]domain.Firm
 	cases          map[uuid.UUID]domain.TrustCase
+	invitations    map[uuid.UUID][]domain.CaseInvitation
 	vaults         map[uuid.UUID][]domain.Vault
 	signers        map[uuid.UUID][]domain.VaultSigner
 	assetInventory map[uuid.UUID][]domain.AssetInventoryItem
@@ -29,6 +30,7 @@ func NewMemorySandboxStore() *MemorySandboxStore {
 	s := &MemorySandboxStore{
 		firms:          make(map[uuid.UUID]domain.Firm),
 		cases:          make(map[uuid.UUID]domain.TrustCase),
+		invitations:    make(map[uuid.UUID][]domain.CaseInvitation),
 		vaults:         make(map[uuid.UUID][]domain.Vault),
 		signers:        make(map[uuid.UUID][]domain.VaultSigner),
 		assetInventory: make(map[uuid.UUID][]domain.AssetInventoryItem),
@@ -94,6 +96,21 @@ func (s *MemorySandboxStore) seed() {
 		UpdatedAt:       now.AddDate(0, 0, -3),
 	}
 
+	s.invitations[vanceCaseID] = []domain.CaseInvitation{
+		{
+			ID:              uuid.New(),
+			FirmID:          apexID,
+			TrustCaseID:     vanceCaseID,
+			InvitedByUserID: ptr(attorneyID),
+			Email:           "evelyn.vance@example.com",
+			Role:            domain.RoleClient,
+			TokenHash:       HashInviteToken("seeded-accepted-vance-client"),
+			ExpiresAt:       now.AddDate(0, -2, -20),
+			AcceptedAt:      ptr(now.AddDate(0, -3, -8)),
+			CreatedAt:       now.AddDate(0, -3, -9),
+		},
+	}
+
 	s.vaults[vanceCaseID] = []domain.Vault{
 		{
 			ID:               vanceVaultID,
@@ -127,8 +144,8 @@ func (s *MemorySandboxStore) seed() {
 				Alg:        "AES-256-GCM",
 				KDF:        "PBKDF2-SHA256",
 				Iterations: 600000,
-				Salt:       "kP9mR2xL7qN4vB8c",
-				IV:         "dT5wY1zH3jF6",
+				Salt:       "a1B2c3D4e5F6g7H8i9J0kA==",
+				IV:         "dT5wY1zH3jF6mN8p",
 				Ciphertext: "U2VydmVyLWJsaW5kIEFFUy0yNTYtR0NNIGNpcGhlcnRleHQgKEdyYW50b3IgUHJpbWFyeSk=",
 			},
 			VerificationSignature: ptr("0x9d3f...e41b"),
@@ -148,8 +165,8 @@ func (s *MemorySandboxStore) seed() {
 				Alg:        "AES-256-GCM",
 				KDF:        "PBKDF2-SHA256",
 				Iterations: 600000,
-				Salt:       "mN4bV7cX2zL9qP1w",
-				IV:         "rK8jH5gF3dS6",
+				Salt:       "mN4bV7cX2zL9qP1wE3rT5Q==",
+				IV:         "rK8jH5gF3dS6pL9m",
 				Ciphertext: "U2VydmVyLWJsaW5kIEFFUy0yNTYtR0NNIGNpcGhlcnRleHQgKEJhbmsgU2FmZSBEZXBvc2l0IEJveCk=",
 			},
 			VerificationSignature: ptr("0x4a7c...882d"),
@@ -169,8 +186,8 @@ func (s *MemorySandboxStore) seed() {
 				Alg:        "AES-256-GCM",
 				KDF:        "PBKDF2-SHA256",
 				Iterations: 600000,
-				Salt:       "qW3eR5tY7uI9oP1a",
-				IV:         "zX2cV4bN6mK8",
+				Salt:       "qW3eR5tY7uI9oP1aS2dF4g==",
+				IV:         "zX2cV4bN6mK8jH1g",
 				Ciphertext: "U2VydmVyLWJsaW5kIEFFUy0yNTYtR0NNIGNpcGhlcnRleHQgKFN1Y2Nlc3NvciBLZXkp",
 			},
 			VerificationSignature: ptr("0x1f0a...c95e"),
@@ -204,8 +221,8 @@ func (s *MemorySandboxStore) seed() {
 				Alg:        "AES-256-GCM",
 				KDF:        "PBKDF2-SHA256",
 				Iterations: 600000,
-				Salt:       "aS1dF2gH3jK4lP5o",
-				IV:         "pO9iU8yT7rE6",
+				Salt:       "aS1dF2gH3jK4lP5oQ6wE7A==",
+				IV:         "pO9iU8yT7rE6wQ5a",
 				Ciphertext: "RW5jcnlwdGVkIG5vdGVzIGZvciBsZWdhY3kgQlRDIGNvbGQgc3RvcmFnZQ==",
 			},
 			CreatedAt: now.AddDate(0, -3, -3),
@@ -294,9 +311,21 @@ func (s *MemorySandboxStore) seed() {
 		CreatedAt:       now.AddDate(0, 0, -12),
 		UpdatedAt:       now.AddDate(0, 0, -1),
 	}
+	s.invitations[chenCaseID] = []domain.CaseInvitation{
+		{
+			ID:              uuid.New(),
+			FirmID:          apexID,
+			TrustCaseID:     chenCaseID,
+			InvitedByUserID: ptr(attorneyID),
+			Email:           "daniel.chen@example.com",
+			Role:            domain.RoleSuccessor,
+			TokenHash:       HashInviteToken("seeded-pending-chen-successor"),
+			ExpiresAt:       now.AddDate(0, 0, 7),
+			CreatedAt:       now.AddDate(0, 0, -1),
+		},
+	}
 
 	// Case 4: Separate Tenant — Harbor Trust & Fiduciary (Wyoming)
-	// Used to verify strict cross-tenant isolation.
 	mercerCaseID := uuid.MustParse("cccc2222-2222-4222-8222-000000000001")
 	s.cases[mercerCaseID] = domain.TrustCase{
 		ID:              mercerCaseID,
@@ -315,7 +344,6 @@ func (s *MemorySandboxStore) seed() {
 		UpdatedAt:       now.AddDate(0, 0, -2),
 	}
 
-	// Seed audit logs
 	s.auditLogs = []domain.AuditLog{
 		{
 			ID:          uuid.New(),
@@ -425,11 +453,22 @@ func (s *MemorySandboxStore) GetTrustCaseDetail(_ context.Context, firmID, caseI
 	}
 	sort.Slice(caseLogs, func(i, j int) bool { return caseLogs[i].CreatedAt.After(caseLogs[j].CreatedAt) })
 
+	invites := make([]domain.CaseInvitation, len(s.invitations[caseID]))
+	copy(invites, s.invitations[caseID])
+	sort.Slice(invites, func(i, j int) bool { return invites[i].CreatedAt.After(invites[j].CreatedAt) })
+
+	signers := make([]domain.VaultSigner, len(s.signers[caseID]))
+	copy(signers, s.signers[caseID])
+
+	assets := make([]domain.AssetInventoryItem, len(s.assetInventory[caseID]))
+	copy(assets, s.assetInventory[caseID])
+
 	return domain.TrustCaseDetail{
 		TrustCase:      tc,
+		Invitations:    invites,
 		Vaults:         nonNil(s.vaults[caseID]),
-		Signers:        nonNil(s.signers[caseID]),
-		AssetInventory: nonNil(s.assetInventory[caseID]),
+		Signers:        signers,
+		AssetInventory: assets,
 		Documents:      nonNil(s.documents[caseID]),
 		CheckIns:       nonNil(s.checkIns[caseID]),
 		AuditLogs:      caseLogs,
@@ -493,6 +532,287 @@ func (s *MemorySandboxStore) CreateTrustCase(_ context.Context, firmID, actorUse
 	})
 
 	return tc, nil
+}
+
+func (s *MemorySandboxStore) UpdateTrustCaseStatus(_ context.Context, firmID, caseID, actorUserID uuid.UUID, nextStatus string) (domain.TrustCase, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tc, ok := s.cases[caseID]
+	if !ok || tc.FirmID != firmID {
+		return domain.TrustCase{}, ErrNotFound
+	}
+	if !domain.ValidateStatusTransition(tc.Status, nextStatus) {
+		return domain.TrustCase{}, ErrInvalidTransition
+	}
+
+	prev := tc.Status
+	now := time.Now().UTC()
+	tc.Status = nextStatus
+	tc.UpdatedAt = now
+	s.cases[caseID] = tc
+
+	s.auditLogs = append(s.auditLogs, domain.AuditLog{
+		ID:          uuid.New(),
+		FirmID:      firmID,
+		TrustCaseID: ptr(tc.ID),
+		ActorUserID: ptr(actorUserID),
+		Action:      "trust_case.status_changed",
+		Metadata:    map[string]any{"from": prev, "to": nextStatus},
+		CreatedAt:   now,
+	})
+	return tc, nil
+}
+
+func (s *MemorySandboxStore) CreateInvitation(_ context.Context, firmID, caseID, actorUserID uuid.UUID, input domain.CreateInvitationInput) (domain.CaseInvitation, string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tc, ok := s.cases[caseID]
+	if !ok || tc.FirmID != firmID {
+		return domain.CaseInvitation{}, "", ErrNotFound
+	}
+
+	rawToken, tokenHash, err := GenerateInviteToken()
+	if err != nil {
+		return domain.CaseInvitation{}, "", err
+	}
+
+	now := time.Now().UTC()
+	inv := domain.CaseInvitation{
+		ID:              uuid.New(),
+		FirmID:          firmID,
+		TrustCaseID:     caseID,
+		InvitedByUserID: ptr(actorUserID),
+		Email:           strings.ToLower(strings.TrimSpace(input.Email)),
+		Role:            input.Role,
+		TokenHash:       tokenHash,
+		ExpiresAt:       now.Add(7 * 24 * time.Hour),
+		CreatedAt:       now,
+	}
+	s.invitations[caseID] = append(s.invitations[caseID], inv)
+
+	// Automatically move a draft case into onboarding when the first invite goes out.
+	if tc.Status == domain.CaseStatusDraft {
+		tc.Status = domain.CaseStatusOnboarding
+		tc.UpdatedAt = now
+		s.cases[caseID] = tc
+	}
+
+	s.auditLogs = append(s.auditLogs, domain.AuditLog{
+		ID:          uuid.New(),
+		FirmID:      firmID,
+		TrustCaseID: ptr(caseID),
+		ActorUserID: ptr(actorUserID),
+		Action:      "invitation.created",
+		Metadata: map[string]any{
+			"role":       inv.Role,
+			"expires_at": inv.ExpiresAt.Format(time.RFC3339),
+		},
+		CreatedAt: now,
+	})
+	return inv, rawToken, nil
+}
+
+func (s *MemorySandboxStore) GetInvitationPreviewByToken(_ context.Context, rawToken string) (domain.InvitationPreview, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	targetHash := HashInviteToken(rawToken)
+	for caseID, list := range s.invitations {
+		for _, inv := range list {
+			if inv.TokenHash == targetHash {
+				tc := s.cases[caseID]
+				firm := s.firms[inv.FirmID]
+				return domain.InvitationPreview{
+					FirmName:          firm.Name,
+					FirmSlug:          firm.Slug,
+					BrandPrimaryColor: firm.BrandPrimaryColor,
+					TrustName:         tc.TrustName,
+					GoverningState:    tc.GoverningState,
+					Role:              inv.Role,
+					Email:             inv.Email,
+					ExpiresAt:         inv.ExpiresAt,
+					AcceptedAt:        inv.AcceptedAt,
+				}, nil
+			}
+		}
+	}
+	return domain.InvitationPreview{}, ErrNotFound
+}
+
+func (s *MemorySandboxStore) AcceptInvitation(_ context.Context, rawToken, fullName string) (domain.AcceptInvitationResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	targetHash := HashInviteToken(rawToken)
+	now := time.Now().UTC()
+	for caseID, list := range s.invitations {
+		for idx, inv := range list {
+			if inv.TokenHash != targetHash {
+				continue
+			}
+			if inv.AcceptedAt != nil {
+				return domain.AcceptInvitationResponse{}, ErrInvitationUsed
+			}
+			if now.After(inv.ExpiresAt) {
+				return domain.AcceptInvitationResponse{}, ErrInvitationExpired
+			}
+
+			inv.AcceptedAt = ptr(now)
+			s.invitations[caseID][idx] = inv
+
+			firm := s.firms[inv.FirmID]
+			s.auditLogs = append(s.auditLogs, domain.AuditLog{
+				ID:          uuid.New(),
+				FirmID:      inv.FirmID,
+				TrustCaseID: ptr(caseID),
+				Action:      "invitation.accepted",
+				Metadata: map[string]any{
+					"role":      inv.Role,
+					"full_name": strings.TrimSpace(fullName),
+				},
+				CreatedAt: now,
+			})
+			return domain.AcceptInvitationResponse{
+				Invitation:  inv,
+				TrustCaseID: caseID,
+				FirmSlug:    firm.Slug,
+				Role:        inv.Role,
+			}, nil
+		}
+	}
+	return domain.AcceptInvitationResponse{}, ErrNotFound
+}
+
+func (s *MemorySandboxStore) AddAssetInventory(_ context.Context, firmID, caseID, actorUserID uuid.UUID, input domain.CreateAssetInventoryInput) (domain.AssetInventoryItem, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tc, ok := s.cases[caseID]
+	if !ok || tc.FirmID != firmID {
+		return domain.AssetInventoryItem{}, ErrNotFound
+	}
+	if input.EncryptedNotes != nil {
+		if err := domain.ValidateEncryptedEnvelope(input.EncryptedNotes); err != nil {
+			return domain.AssetInventoryItem{}, err
+		}
+	}
+
+	now := time.Now().UTC()
+	var pubID, netHint *string
+	if v := strings.TrimSpace(input.PublicIdentifier); v != "" {
+		pubID = &v
+	}
+	if v := strings.TrimSpace(input.NetworkHint); v != "" {
+		netHint = &v
+	}
+
+	item := domain.AssetInventoryItem{
+		ID:                 uuid.New(),
+		FirmID:             firmID,
+		TrustCaseID:        caseID,
+		AssetCategory:      input.AssetCategory,
+		InstitutionOrLabel: strings.TrimSpace(input.InstitutionOrLabel),
+		PublicIdentifier:   pubID,
+		NetworkHint:        netHint,
+		EncryptedNotes:     input.EncryptedNotes,
+		CreatedAt:          now,
+		UpdatedAt:          now,
+	}
+	s.assetInventory[caseID] = append(s.assetInventory[caseID], item)
+
+	tc.UpdatedAt = now
+	s.cases[caseID] = tc
+
+	s.auditLogs = append(s.auditLogs, domain.AuditLog{
+		ID:          uuid.New(),
+		FirmID:      firmID,
+		TrustCaseID: ptr(caseID),
+		ActorUserID: ptr(actorUserID),
+		Action:      "asset_inventory.added",
+		Metadata: map[string]any{
+			"asset_category":      item.AssetCategory,
+			"has_encrypted_notes": item.EncryptedNotes != nil,
+		},
+		CreatedAt: now,
+	})
+	return item, nil
+}
+
+func (s *MemorySandboxStore) DeleteAssetInventory(_ context.Context, firmID, caseID, assetID, actorUserID uuid.UUID) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tc, ok := s.cases[caseID]
+	if !ok || tc.FirmID != firmID {
+		return ErrNotFound
+	}
+
+	items := s.assetInventory[caseID]
+	for idx, it := range items {
+		if it.ID == assetID && it.FirmID == firmID {
+			s.assetInventory[caseID] = append(items[:idx], items[idx+1:]...)
+			now := time.Now().UTC()
+			tc.UpdatedAt = now
+			s.cases[caseID] = tc
+			s.auditLogs = append(s.auditLogs, domain.AuditLog{
+				ID:          uuid.New(),
+				FirmID:      firmID,
+				TrustCaseID: ptr(caseID),
+				ActorUserID: ptr(actorUserID),
+				Action:      "asset_inventory.removed",
+				Metadata:    map[string]any{"asset_id": assetID.String()},
+				CreatedAt:   now,
+			})
+			return nil
+		}
+	}
+	return ErrNotFound
+}
+
+func (s *MemorySandboxStore) UpdateSignerEncryptedHint(_ context.Context, firmID, caseID, signerID, actorUserID uuid.UUID, input domain.UpdateSignerEncryptedHintInput) (domain.VaultSigner, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tc, ok := s.cases[caseID]
+	if !ok || tc.FirmID != firmID {
+		return domain.VaultSigner{}, ErrNotFound
+	}
+	if err := domain.ValidateEncryptedEnvelope(input.EncryptedLocationHint); err != nil {
+		return domain.VaultSigner{}, err
+	}
+
+	signers := s.signers[caseID]
+	for idx, sg := range signers {
+		if sg.ID == signerID && sg.FirmID == firmID {
+			envCopy := *input.EncryptedLocationHint
+			sg.EncryptedLocationHint = &envCopy
+			signers[idx] = sg
+			s.signers[caseID] = signers
+
+			now := time.Now().UTC()
+			tc.UpdatedAt = now
+			s.cases[caseID] = tc
+
+			s.auditLogs = append(s.auditLogs, domain.AuditLog{
+				ID:          uuid.New(),
+				FirmID:      firmID,
+				TrustCaseID: ptr(caseID),
+				ActorUserID: ptr(actorUserID),
+				Action:      "signer.encrypted_hint_updated",
+				Metadata: map[string]any{
+					"signer_role": sg.SignerRole,
+					"alg":         envCopy.Alg,
+					"kdf":         envCopy.KDF,
+					"iterations":  envCopy.Iterations,
+				},
+				CreatedAt: now,
+			})
+			return sg, nil
+		}
+	}
+	return domain.VaultSigner{}, ErrNotFound
 }
 
 func (s *MemorySandboxStore) ListAuditLogs(_ context.Context, firmID uuid.UUID, limit int) ([]domain.AuditLog, error) {

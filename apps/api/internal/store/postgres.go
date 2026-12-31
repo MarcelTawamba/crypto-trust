@@ -141,12 +141,29 @@ func (s *PostgresStore) GetTrustCaseDetail(ctx context.Context, firmID, caseID u
 
 	detail := domain.TrustCaseDetail{
 		TrustCase:      tc,
+		Invitations:    []domain.CaseInvitation{},
 		Vaults:         []domain.Vault{},
 		Signers:        []domain.VaultSigner{},
 		AssetInventory: []domain.AssetInventoryItem{},
 		Documents:      []domain.Document{},
 		CheckIns:       []domain.CheckIn{},
 		AuditLogs:      []domain.AuditLog{},
+	}
+
+	if iRows, err := s.pool.Query(ctx, `
+		SELECT id, firm_id, trust_case_id, invited_by_user_id, email, role, expires_at, accepted_at, created_at
+		FROM case_invitations WHERE firm_id = $1 AND trust_case_id = $2 ORDER BY created_at DESC
+	`, firmID, caseID); err == nil {
+		defer iRows.Close()
+		for iRows.Next() {
+			var inv domain.CaseInvitation
+			if err := iRows.Scan(&inv.ID, &inv.FirmID, &inv.TrustCaseID, &inv.InvitedByUserID, &inv.Email, &inv.Role, &inv.ExpiresAt, &inv.AcceptedAt, &inv.CreatedAt); err != nil {
+				return domain.TrustCaseDetail{}, err
+			}
+			detail.Invitations = append(detail.Invitations, inv)
+		}
+	} else {
+		return domain.TrustCaseDetail{}, err
 	}
 
 	if vRows, err := s.pool.Query(ctx, `
@@ -330,6 +347,356 @@ func (s *PostgresStore) CreateTrustCase(ctx context.Context, firmID, actorUserID
 	}
 	tc.SignerCount = 3
 	return tc, nil
+}
+
+func (s *PostgresStore) UpdateTrustCaseStatus(ctx context.Context, firmID, caseID, actorUserID uuid.UUID, nextStatus string) (domain.TrustCase, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return domain.TrustCase{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var current string
+	if err := tx.QueryRow(ctx, `
+		SELECT status FROM trust_cases WHERE firm_id = $1 AND id = $2 FOR UPDATE
+	`, firmID, caseID).Scan(&current); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.TrustCase{}, ErrNotFound
+		}
+		return domain.TrustCase{}, err
+	}
+	if !domain.ValidateStatusTransition(current, nextStatus) {
+		return domain.TrustCase{}, ErrInvalidTransition
+	}
+
+	var tc domain.TrustCase
+	if err := tx.QueryRow(ctx, `
+		UPDATE trust_cases SET status = $3, updated_at = now()
+		WHERE firm_id = $1 AND id = $2
+		RETURNING id, firm_id, client_id, attorney_id, trust_name, governing_state, key_topology, status, created_at, updated_at
+	`, firmID, caseID, nextStatus).Scan(
+		&tc.ID, &tc.FirmID, &tc.ClientID, &tc.AttorneyID,
+		&tc.TrustName, &tc.GoverningState, &tc.KeyTopology, &tc.Status,
+		&tc.CreatedAt, &tc.UpdatedAt,
+	); err != nil {
+		return domain.TrustCase{}, err
+	}
+
+	meta, _ := json.Marshal(map[string]any{"from": current, "to": nextStatus})
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO audit_logs (firm_id, trust_case_id, actor_user_id, action, metadata)
+		VALUES ($1, $2, $3, 'trust_case.status_changed', $4)
+	`, firmID, tc.ID, actorUserID, meta); err != nil {
+		return domain.TrustCase{}, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return domain.TrustCase{}, err
+	}
+	return tc, nil
+}
+
+func (s *PostgresStore) CreateInvitation(ctx context.Context, firmID, caseID, actorUserID uuid.UUID, input domain.CreateInvitationInput) (domain.CaseInvitation, string, error) {
+	rawToken, tokenHash, err := GenerateInviteToken()
+	if err != nil {
+		return domain.CaseInvitation{}, "", err
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return domain.CaseInvitation{}, "", err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var status string
+	if err := tx.QueryRow(ctx, `
+		SELECT status FROM trust_cases WHERE firm_id = $1 AND id = $2 FOR UPDATE
+	`, firmID, caseID).Scan(&status); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.CaseInvitation{}, "", ErrNotFound
+		}
+		return domain.CaseInvitation{}, "", err
+	}
+
+	expiresAt := time.Now().UTC().Add(7 * 24 * time.Hour)
+	var inv domain.CaseInvitation
+	err = tx.QueryRow(ctx, `
+		INSERT INTO case_invitations (firm_id, trust_case_id, invited_by_user_id, email, role, token_hash, expires_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		RETURNING id, firm_id, trust_case_id, invited_by_user_id, email, role, expires_at, accepted_at, created_at
+	`, firmID, caseID, actorUserID, strings.ToLower(strings.TrimSpace(input.Email)), input.Role, tokenHash, expiresAt).Scan(
+		&inv.ID, &inv.FirmID, &inv.TrustCaseID, &inv.InvitedByUserID,
+		&inv.Email, &inv.Role, &inv.ExpiresAt, &inv.AcceptedAt, &inv.CreatedAt,
+	)
+	if err != nil {
+		return domain.CaseInvitation{}, "", err
+	}
+
+	if status == domain.CaseStatusDraft {
+		if _, err := tx.Exec(ctx, `
+			UPDATE trust_cases SET status = 'onboarding', updated_at = now()
+			WHERE firm_id = $1 AND id = $2
+		`, firmID, caseID); err != nil {
+			return domain.CaseInvitation{}, "", err
+		}
+	}
+
+	meta, _ := json.Marshal(map[string]any{"role": inv.Role, "expires_at": inv.ExpiresAt.Format(time.RFC3339)})
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO audit_logs (firm_id, trust_case_id, actor_user_id, action, metadata)
+		VALUES ($1, $2, $3, 'invitation.created', $4)
+	`, firmID, caseID, actorUserID, meta); err != nil {
+		return domain.CaseInvitation{}, "", err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return domain.CaseInvitation{}, "", err
+	}
+	return inv, rawToken, nil
+}
+
+func (s *PostgresStore) GetInvitationPreviewByToken(ctx context.Context, rawToken string) (domain.InvitationPreview, error) {
+	var p domain.InvitationPreview
+	err := s.pool.QueryRow(ctx, `
+		SELECT f.name, f.slug, f.brand_primary_color, tc.trust_name, tc.governing_state, ci.role, ci.email, ci.expires_at, ci.accepted_at
+		FROM case_invitations ci
+		JOIN firms f ON f.id = ci.firm_id
+		JOIN trust_cases tc ON tc.id = ci.trust_case_id AND tc.firm_id = ci.firm_id
+		WHERE ci.token_hash = $1
+	`, HashInviteToken(rawToken)).Scan(
+		&p.FirmName, &p.FirmSlug, &p.BrandPrimaryColor,
+		&p.TrustName, &p.GoverningState,
+		&p.Role, &p.Email, &p.ExpiresAt, &p.AcceptedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.InvitationPreview{}, ErrNotFound
+	}
+	return p, err
+}
+
+func (s *PostgresStore) AcceptInvitation(ctx context.Context, rawToken, fullName string) (domain.AcceptInvitationResponse, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return domain.AcceptInvitationResponse{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var inv domain.CaseInvitation
+	var firmSlug string
+	err = tx.QueryRow(ctx, `
+		SELECT ci.id, ci.firm_id, ci.trust_case_id, ci.invited_by_user_id, ci.email, ci.role, ci.expires_at, ci.accepted_at, ci.created_at, f.slug
+		FROM case_invitations ci
+		JOIN firms f ON f.id = ci.firm_id
+		WHERE ci.token_hash = $1
+		FOR UPDATE OF ci
+	`, HashInviteToken(rawToken)).Scan(
+		&inv.ID, &inv.FirmID, &inv.TrustCaseID, &inv.InvitedByUserID,
+		&inv.Email, &inv.Role, &inv.ExpiresAt, &inv.AcceptedAt, &inv.CreatedAt, &firmSlug,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.AcceptInvitationResponse{}, ErrNotFound
+	}
+	if err != nil {
+		return domain.AcceptInvitationResponse{}, err
+	}
+	if inv.AcceptedAt != nil {
+		return domain.AcceptInvitationResponse{}, ErrInvitationUsed
+	}
+	if time.Now().UTC().After(inv.ExpiresAt) {
+		return domain.AcceptInvitationResponse{}, ErrInvitationExpired
+	}
+
+	if err := tx.QueryRow(ctx, `
+		UPDATE case_invitations SET accepted_at = now()
+		WHERE id = $1 AND accepted_at IS NULL
+		RETURNING accepted_at
+	`, inv.ID).Scan(&inv.AcceptedAt); err != nil {
+		return domain.AcceptInvitationResponse{}, err
+	}
+
+	meta, _ := json.Marshal(map[string]any{"role": inv.Role, "full_name": strings.TrimSpace(fullName)})
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO audit_logs (firm_id, trust_case_id, action, metadata)
+		VALUES ($1, $2, 'invitation.accepted', $3)
+	`, inv.FirmID, inv.TrustCaseID, meta); err != nil {
+		return domain.AcceptInvitationResponse{}, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return domain.AcceptInvitationResponse{}, err
+	}
+	return domain.AcceptInvitationResponse{
+		Invitation:  inv,
+		TrustCaseID: inv.TrustCaseID,
+		FirmSlug:    firmSlug,
+		Role:        inv.Role,
+	}, nil
+}
+
+func (s *PostgresStore) AddAssetInventory(ctx context.Context, firmID, caseID, actorUserID uuid.UUID, input domain.CreateAssetInventoryInput) (domain.AssetInventoryItem, error) {
+	if input.EncryptedNotes != nil {
+		if err := domain.ValidateEncryptedEnvelope(input.EncryptedNotes); err != nil {
+			return domain.AssetInventoryItem{}, err
+		}
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return domain.AssetInventoryItem{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var exists bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM trust_cases WHERE firm_id = $1 AND id = $2)`, firmID, caseID).Scan(&exists); err != nil {
+		return domain.AssetInventoryItem{}, err
+	}
+	if !exists {
+		return domain.AssetInventoryItem{}, ErrNotFound
+	}
+
+	var notesBytes []byte
+	if input.EncryptedNotes != nil {
+		notesBytes, err = json.Marshal(input.EncryptedNotes)
+		if err != nil {
+			return domain.AssetInventoryItem{}, err
+		}
+	}
+
+	var pubID, netHint *string
+	if v := strings.TrimSpace(input.PublicIdentifier); v != "" {
+		pubID = &v
+	}
+	if v := strings.TrimSpace(input.NetworkHint); v != "" {
+		netHint = &v
+	}
+
+	var item domain.AssetInventoryItem
+	var retNotes []byte
+	err = tx.QueryRow(ctx, `
+		INSERT INTO asset_inventory (firm_id, trust_case_id, asset_category, institution_or_label, public_identifier, network_hint, encrypted_notes)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		RETURNING id, firm_id, trust_case_id, asset_category, institution_or_label, public_identifier, network_hint, encrypted_notes, created_at, updated_at
+	`, firmID, caseID, input.AssetCategory, strings.TrimSpace(input.InstitutionOrLabel), pubID, netHint, notesBytes).Scan(
+		&item.ID, &item.FirmID, &item.TrustCaseID, &item.AssetCategory,
+		&item.InstitutionOrLabel, &item.PublicIdentifier, &item.NetworkHint,
+		&retNotes, &item.CreatedAt, &item.UpdatedAt,
+	)
+	if err != nil {
+		return domain.AssetInventoryItem{}, err
+	}
+	if len(retNotes) > 0 && string(retNotes) != "null" {
+		var env domain.EncryptedEnvelope
+		if err := json.Unmarshal(retNotes, &env); err == nil {
+			item.EncryptedNotes = &env
+		}
+	}
+
+	meta, _ := json.Marshal(map[string]any{
+		"asset_category":      item.AssetCategory,
+		"has_encrypted_notes": item.EncryptedNotes != nil,
+	})
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO audit_logs (firm_id, trust_case_id, actor_user_id, action, metadata)
+		VALUES ($1, $2, $3, 'asset_inventory.added', $4)
+	`, firmID, caseID, actorUserID, meta); err != nil {
+		return domain.AssetInventoryItem{}, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return domain.AssetInventoryItem{}, err
+	}
+	return item, nil
+}
+
+func (s *PostgresStore) DeleteAssetInventory(ctx context.Context, firmID, caseID, assetID, actorUserID uuid.UUID) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	tag, err := tx.Exec(ctx, `
+		DELETE FROM asset_inventory WHERE firm_id = $1 AND trust_case_id = $2 AND id = $3
+	`, firmID, caseID, assetID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+
+	meta, _ := json.Marshal(map[string]any{"asset_id": assetID.String()})
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO audit_logs (firm_id, trust_case_id, actor_user_id, action, metadata)
+		VALUES ($1, $2, $3, 'asset_inventory.removed', $4)
+	`, firmID, caseID, actorUserID, meta); err != nil {
+		return err
+	}
+
+	return tx.Commit(ctx)
+}
+
+func (s *PostgresStore) UpdateSignerEncryptedHint(ctx context.Context, firmID, caseID, signerID, actorUserID uuid.UUID, input domain.UpdateSignerEncryptedHintInput) (domain.VaultSigner, error) {
+	if err := domain.ValidateEncryptedEnvelope(input.EncryptedLocationHint); err != nil {
+		return domain.VaultSigner{}, err
+	}
+	envBytes, err := json.Marshal(input.EncryptedLocationHint)
+	if err != nil {
+		return domain.VaultSigner{}, err
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return domain.VaultSigner{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var sg domain.VaultSigner
+	var retEnv []byte
+	err = tx.QueryRow(ctx, `
+		UPDATE vault_signers vs
+		SET encrypted_location_hint = $4
+		FROM vaults v
+		WHERE vs.vault_id = v.id
+		  AND v.firm_id = $1
+		  AND v.trust_case_id = $2
+		  AND vs.firm_id = $1
+		  AND vs.id = $3
+		RETURNING vs.id, vs.firm_id, vs.vault_id, vs.user_id, vs.signer_role, vs.signer_type, vs.wallet_address, vs.hardware_label, vs.encrypted_location_hint, vs.verification_signature, vs.verified_at, vs.created_at
+	`, firmID, caseID, signerID, envBytes).Scan(
+		&sg.ID, &sg.FirmID, &sg.VaultID, &sg.UserID, &sg.SignerRole, &sg.SignerType,
+		&sg.WalletAddress, &sg.HardwareLabel, &retEnv, &sg.VerificationSignature, &sg.VerifiedAt, &sg.CreatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.VaultSigner{}, ErrNotFound
+	}
+	if err != nil {
+		return domain.VaultSigner{}, err
+	}
+	if len(retEnv) > 0 && string(retEnv) != "null" {
+		var env domain.EncryptedEnvelope
+		if err := json.Unmarshal(retEnv, &env); err == nil {
+			sg.EncryptedLocationHint = &env
+		}
+	}
+
+	meta, _ := json.Marshal(map[string]any{
+		"signer_role": sg.SignerRole,
+		"alg":         input.EncryptedLocationHint.Alg,
+		"kdf":         input.EncryptedLocationHint.KDF,
+		"iterations":  input.EncryptedLocationHint.Iterations,
+	})
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO audit_logs (firm_id, trust_case_id, actor_user_id, action, metadata)
+		VALUES ($1, $2, $3, 'signer.encrypted_hint_updated', $4)
+	`, firmID, caseID, actorUserID, meta); err != nil {
+		return domain.VaultSigner{}, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return domain.VaultSigner{}, err
+	}
+	return sg, nil
 }
 
 func (s *PostgresStore) ListAuditLogs(ctx context.Context, firmID uuid.UUID, limit int) ([]domain.AuditLog, error) {

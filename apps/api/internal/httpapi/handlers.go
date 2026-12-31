@@ -21,11 +21,24 @@ type Handlers struct {
 	sandboxMode bool
 }
 
-var validTopologies = map[string]bool{
-	domain.TopologyGrantorMajority:      true,
-	domain.TopologyCollaborativeAdvisor: true,
-	domain.TopologyTimelockedRecovery:   true,
-}
+var (
+	validTopologies = map[string]bool{
+		domain.TopologyGrantorMajority:      true,
+		domain.TopologyCollaborativeAdvisor: true,
+		domain.TopologyTimelockedRecovery:   true,
+	}
+	validInviteRoles = map[string]bool{
+		domain.RoleClient:    true,
+		domain.RoleSuccessor: true,
+		domain.RoleAdvisor:   true,
+	}
+	validAssetCategories = map[string]bool{
+		"exchange_account": true,
+		"hardware_wallet":  true,
+		"software_wallet":  true,
+		"other":            true,
+	}
+)
 
 func (h *Handlers) Health(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -147,6 +160,216 @@ func (h *Handlers) CreateTrustCase(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, created)
 }
 
+func (h *Handlers) UpdateTrustCaseStatus(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "missing principal")
+		return
+	}
+	caseID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", "trust case id must be a valid UUID")
+		return
+	}
+
+	var input domain.UpdateTrustCaseStatusInput
+	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", "request body must be valid JSON")
+		return
+	}
+	input.Status = strings.TrimSpace(input.Status)
+	if input.Status == "" {
+		writeError(w, http.StatusUnprocessableEntity, "validation_error", "status is required")
+		return
+	}
+
+	updated, err := h.store.UpdateTrustCaseStatus(r.Context(), p.FirmID, caseID, p.UserID, input.Status)
+	if err != nil {
+		h.handleStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
+}
+
+func (h *Handlers) CreateInvitation(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "missing principal")
+		return
+	}
+	caseID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", "trust case id must be a valid UUID")
+		return
+	}
+
+	var input domain.CreateInvitationInput
+	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", "request body must be valid JSON")
+		return
+	}
+	input.Email = strings.TrimSpace(input.Email)
+	input.Role = strings.TrimSpace(input.Role)
+	if !strings.Contains(input.Email, "@") || len(input.Email) < 5 {
+		writeError(w, http.StatusUnprocessableEntity, "validation_error", "valid email is required")
+		return
+	}
+	if !validInviteRoles[input.Role] {
+		writeError(w, http.StatusUnprocessableEntity, "validation_error", "role must be client, successor, or advisor")
+		return
+	}
+
+	inv, rawToken, err := h.store.CreateInvitation(r.Context(), p.FirmID, caseID, p.UserID, input)
+	if err != nil {
+		h.handleStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, domain.CreateInvitationResponse{
+		Invitation:  inv,
+		InviteToken: rawToken,
+		InviteURL:   "/invite/" + rawToken,
+	})
+}
+
+func (h *Handlers) GetInvitationPreview(w http.ResponseWriter, r *http.Request) {
+	token := strings.TrimSpace(chi.URLParam(r, "token"))
+	if token == "" {
+		writeError(w, http.StatusBadRequest, "invalid_token", "invitation token is required")
+		return
+	}
+	preview, err := h.store.GetInvitationPreviewByToken(r.Context(), token)
+	if err != nil {
+		h.handleStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, preview)
+}
+
+func (h *Handlers) AcceptInvitation(w http.ResponseWriter, r *http.Request) {
+	token := strings.TrimSpace(chi.URLParam(r, "token"))
+	if token == "" {
+		writeError(w, http.StatusBadRequest, "invalid_token", "invitation token is required")
+		return
+	}
+
+	var input domain.AcceptInvitationInput
+	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", "request body must be valid JSON")
+		return
+	}
+	input.FullName = strings.TrimSpace(input.FullName)
+	if len(input.FullName) < 2 || len(input.FullName) > 120 {
+		writeError(w, http.StatusUnprocessableEntity, "validation_error", "full_name must be between 2 and 120 characters")
+		return
+	}
+
+	resp, err := h.store.AcceptInvitation(r.Context(), token, input.FullName)
+	if err != nil {
+		h.handleStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (h *Handlers) AddAssetInventory(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "missing principal")
+		return
+	}
+	caseID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", "trust case id must be a valid UUID")
+		return
+	}
+
+	var input domain.CreateAssetInventoryInput
+	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", "request body must be valid JSON")
+		return
+	}
+	if !validAssetCategories[input.AssetCategory] {
+		writeError(w, http.StatusUnprocessableEntity, "validation_error", "invalid asset_category")
+		return
+	}
+	input.InstitutionOrLabel = strings.TrimSpace(input.InstitutionOrLabel)
+	if len(input.InstitutionOrLabel) < 2 || len(input.InstitutionOrLabel) > 160 {
+		writeError(w, http.StatusUnprocessableEntity, "validation_error", "institution_or_label must be between 2 and 160 characters")
+		return
+	}
+	if input.EncryptedNotes != nil {
+		if err := domain.ValidateEncryptedEnvelope(input.EncryptedNotes); err != nil {
+			writeError(w, http.StatusUnprocessableEntity, "invalid_encrypted_envelope", err.Error())
+			return
+		}
+	}
+
+	item, err := h.store.AddAssetInventory(r.Context(), p.FirmID, caseID, p.UserID, input)
+	if err != nil {
+		h.handleStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, item)
+}
+
+func (h *Handlers) DeleteAssetInventory(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "missing principal")
+		return
+	}
+	caseID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", "trust case id must be a valid UUID")
+		return
+	}
+	assetID, err := uuid.Parse(chi.URLParam(r, "assetId"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", "asset id must be a valid UUID")
+		return
+	}
+	if err := h.store.DeleteAssetInventory(r.Context(), p.FirmID, caseID, assetID, p.UserID); err != nil {
+		h.handleStoreErr(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *Handlers) UpdateSignerEncryptedHint(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "missing principal")
+		return
+	}
+	caseID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", "trust case id must be a valid UUID")
+		return
+	}
+	signerID, err := uuid.Parse(chi.URLParam(r, "signerId"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", "signer id must be a valid UUID")
+		return
+	}
+
+	var input domain.UpdateSignerEncryptedHintInput
+	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", "request body must be valid JSON")
+		return
+	}
+	if err := domain.ValidateEncryptedEnvelope(input.EncryptedLocationHint); err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "invalid_encrypted_envelope", err.Error())
+		return
+	}
+
+	updated, err := h.store.UpdateSignerEncryptedHint(r.Context(), p.FirmID, caseID, signerID, p.UserID, input)
+	if err != nil {
+		h.handleStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
+}
+
 func (h *Handlers) ListAuditLogs(w http.ResponseWriter, r *http.Request) {
 	p, ok := auth.PrincipalFromContext(r.Context())
 	if !ok {
@@ -168,7 +391,6 @@ func (h *Handlers) ListAuditLogs(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handlers) TestSecretScan(w http.ResponseWriter, _ *http.Request) {
-	// If SecretScannerMiddleware allowed the request through, payload is clean.
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":  "clean",
 		"code":    "ZERO_CUSTODY_PASS",
@@ -177,12 +399,19 @@ func (h *Handlers) TestSecretScan(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (h *Handlers) handleStoreErr(w http.ResponseWriter, err error) {
-	if errors.Is(err, store.ErrNotFound) {
+	switch {
+	case errors.Is(err, store.ErrNotFound):
 		writeError(w, http.StatusNotFound, "not_found", "resource not found")
-		return
+	case errors.Is(err, store.ErrInvalidTransition):
+		writeError(w, http.StatusUnprocessableEntity, "invalid_transition", err.Error())
+	case errors.Is(err, store.ErrInvitationExpired):
+		writeError(w, http.StatusGone, "invitation_expired", err.Error())
+	case errors.Is(err, store.ErrInvitationUsed):
+		writeError(w, http.StatusGone, "invitation_already_accepted", err.Error())
+	default:
+		h.logger.Error("store_error", "error", err.Error())
+		writeError(w, http.StatusInternalServerError, "internal_error", "an internal error occurred")
 	}
-	h.logger.Error("store_error", "error", err.Error())
-	writeError(w, http.StatusInternalServerError, "internal_error", "an internal error occurred")
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
